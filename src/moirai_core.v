@@ -16,6 +16,10 @@
  *           X everything else, from registers
  * A first instruction runs at lag 3.  X squashes younger work when a prediction
  * was wrong or when what it did could change who should run next.
+ *
+ * Retry: an instruction that needs the data memory or the trace port while it
+ * is busy has no effect and is fetched again.  Its thread keeps the pipeline,
+ * so nothing can overtake it and no logical time passes.
  */
 `default_nettype none
 
@@ -24,7 +28,8 @@ module moirai_core #(
     parameter TW  = 4,    // log2(NT)
     parameter HD  = 17,   // input history: 16 samples and one to see an edge
     parameter FD  = 16,   // output schedule depth (power of two)
-    parameter FW  = 4     // log2(FD)
+    parameter FW  = 4,    // log2(FD)
+    parameter MW  = 10    // data memory address bits, counted in 16-bit halves
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -32,6 +37,7 @@ module moirai_core #(
     input  wire [15:0] pin_i,
     output reg  [15:0] pin_o,
     output reg  [15:0] pin_oe,
+    output wire [3:0]  wires,       // the four internal wires
     input  wire [15:0] cfg_od,      // open drain: a driven 1 becomes a release
     input  wire [4:0]  cfg_lat,     // logical-to-pin latency
     // program memory (synchronous read, data valid the cycle after imem_en)
@@ -44,22 +50,37 @@ module moirai_core #(
     input  wire [1:0]  spawn_frame,
     output wire        spawn_ack,
     input  wire        kill_all,
-    // FIFOs, four channels
+    // host-to-thread FIFOs, four channels
     input  wire [3:0]  tx_ne,
     input  wire [31:0] tx_data,
     output wire [3:0]  tx_pop,
-    input  wire [3:0]  rx_full,
-    output wire [3:0]  rx_push,
-    output wire [7:0]  rx_data,
+    // records for the trace memory, stamped with logical time
+    output wire        rec_v,
+    output wire [3:0]  rec_kind,
+    output wire [15:0] rec_t,
+    output wire [15:0] rec_data,
+    input  wire        rec_free,
+    input  wire        cfg_det,     // also record what threads saw in the FIFOs
+    input  wire        cfg_mark,    // also record SIG
+    output wire        tape_arm,
+    // data memory, 16-bit halves
+    output wire [MW-1:0] dm_addr,
+    input  wire        dm_hit,
+    input  wire [15:0] dm_q,
+    output wire        dm_pf,       // keep the word of dm_pf_addr at hand
+    output wire [MW-1:0] dm_pf_addr,
+    output wire        dm_put,
+    output wire [15:0] dm_d,
+    input  wire        dm_put_free,
     // status
-    output reg         ev_late,     // an effect missed its slot
+    output reg         ev_late,     // an effect missed its slot, or history ran out
     output reg         ev_spin,     // SPIN with no free thread
-    output reg         ev_ovf,      // PUSH into a full FIFO
     output reg  [3:0]  sig,         // SIG pulses
     output wire [NT-1:0] active,
+    output reg  [4:0]  max_lag,     // largest lag seen since clr_stat
+    input  wire        clr_stat,
     output reg  [15:0] now
 );
-  integer i, j;
   genvar g;
 
   localparam S_FREE = 3'd0, S_READY = 3'd1, S_TIMER = 3'd2,
@@ -68,7 +89,9 @@ module moirai_core #(
   localparam O_PIN = 4'd0,  O_OUT = 4'd1,  O_IN  = 4'd2,  O_BR   = 4'd3,
              O_ALU = 4'd4,  O_LDI = 4'd5,  O_SPIN = 4'd6, O_CUT  = 4'd7,
              O_FIFO = 4'd8, O_SETN = 4'd9, O_SYS = 4'd10, O_OUTC = 4'd11,
-             O_INC = 4'd12, O_OUTS = 4'd13, O_SIG = 4'd14, O_NOP = 4'd15;
+             O_INC = 4'd12, O_OUTS = 4'd13, O_WIO = 4'd14, O_MISC = 4'd15;
+
+  localparam M_SIG = 4'd1, M_SEEK = 4'd2, M_GET = 4'd3, M_PUT = 4'd4, M_TAPE = 4'd5;
 
   localparam A_IMM = 3'd0, A_REG = 3'd1, A_POS = 3'd2, A_NEG = 3'd3,
              A_ANY = 3'd4, A_HI  = 3'd5, A_LO  = 3'd6, A_SYS = 3'd7;
@@ -92,6 +115,7 @@ module moirai_core #(
   reg          lastb[0:3];
   reg          line [0:3];
   reg [4:0]    pinx [0:3];
+  reg [MW-1:0] mp   [0:3];      // data memory pointer
 
   // stage D: the SRAM output belongs to this thread and pc
   reg          dv, dnew;
@@ -105,7 +129,7 @@ module moirai_core #(
   reg [8:0]    xpc;
   reg [15:0]   xt;
   reg [4:0]    xn;
-  reg          xT;
+  reg          xfl;
   reg [1:0]    xf;
 
   // ----------------------------------------------------- the past: inputs
@@ -115,28 +139,47 @@ module moirai_core #(
   assign pins_now = {8'h00, vwire, vwire, pin_i};
 
   // --------------------------------------------------- the future: outputs
-  // Three sets per slot; 0 beats 1 beats release, so order never matters.
-  reg [23:0] f0 [0:FD-1];
-  reg [23:0] f1 [0:FD-1];
-  reg [23:0] fz [0:FD-1];
+  // Two bits per pin and slot: 0 nothing, 1 release, 2 drive high, 3 drive low.
+  // Writers merge by taking the larger, so low beats high beats release and
+  // the order of writers never matters.
+  reg [47:0] fut [0:FD-1];
   reg [7:0]  vlow;                       // the two ends of four internal wires
   assign vwire = ~(vlow[3:0] | vlow[7:4]);
+  assign wires = vwire;
+
+  function [47:0] wmerge(input [47:0] a, input [47:0] b);
+    integer k;
+    begin
+      for (k = 0; k < 24; k = k + 1)
+        wmerge[2*k +: 2] = (a[2*k +: 2] > b[2*k +: 2]) ? a[2*k +: 2] : b[2*k +: 2];
+    end
+  endfunction
 
   // ---------------------------------------------------------------- decode
   wire [3:0]  op  = ir[31:28];
   wire [2:0]  am  = (op == O_LDI) ? A_IMM : ir[27:25];
   wire [6:0]  aa  = (op == O_LDI) ? 7'd0  : ir[24:18];
-  wire        is_out = (op == O_OUT) | (op == O_OUTC) | (op == O_OUTS);
-  wire        is_in  = (op == O_IN)  | (op == O_INC);
-  wire        is_io  = is_out | is_in;
-  wire [1:0]  lb  = (is_io | op == O_PIN) ? ir[17:16] : 2'd0;
+  wire [3:0]  fn  = ir[17:14];
+  wire        is_out  = (op == O_OUT) | (op == O_OUTC) | (op == O_OUTS);
+  wire        is_in   = (op == O_IN)  | (op == O_INC);
+  wire        is_io   = is_out | is_in;
+  wire        is_wout = (op == O_WIO) & ~ir[5];
+  wire        is_win  = (op == O_WIO) &  ir[5];
+  wire        is_sh   = is_io | (op == O_WIO);     // pin in [15:11], register in [10:7]
+  wire [1:0]  lb  = (is_sh | op == O_PIN) ? ir[17:16] : 2'd0;
+  wire        pin_wr  = (op == O_PIN) & ~(ir[6:5] == 2'd3 & ir[13:12] == 2'd3);   // PIN that touches a pin
+  wire        is_sig  = (op == O_MISC) & (fn == M_SIG);
+  wire        is_seek = (op == O_MISC) & (fn == M_SEEK);
+  wire        is_tget = (op == O_MISC) & (fn == M_GET);
+  wire        is_tput = (op == O_MISC) & (fn == M_PUT);
+  wire        is_tape = (op == O_MISC) & (fn == M_TAPE);
 
   function [4:0] rmap(input [1:0] f, input [3:0] r);
     rmap = r[3] ? {2'b00, r[2:0]} : {f, r[2:0]};
   endfunction
 
-  // register read ports: a = the operand a field modifies, b = source, d = delay
-  wire [3:0] ra_f = is_io ? ir[10:7] : (op == O_BR) ? ir[12:9] :
+  // register read ports: a = the operand a field modifies, b = source or delay
+  wire [3:0] ra_f = is_sh ? ir[10:7] : (op == O_BR) ? ir[12:9] :
                     (op == O_FIFO) ? ir[15:12] : ir[13:10];
   wire [4:0] ra = rmap(xf, ra_f);
   wire [4:0] rb = rmap(xf, (am == A_REG) ? aa[3:0] : ir[3:0]);
@@ -149,9 +192,9 @@ module moirai_core #(
   wire [FW-1:0] slot = late ? now[FW-1:0] + 1'b1 : xt[FW-1:0] + cfg_lat[FW-1:0];
 
   // ------------------------------------------------------------- pin access
-  wire [4:0] pa = (is_io ? ir[15:11] : (op == O_BR) ? ir[13:9] : ir[4:0]) ^ pinx[xf];
+  wire [4:0] pa = (is_sh ? ir[15:11] : (op == O_BR) ? ir[13:9] : ir[4:0]) ^ pinx[xf];
   wire [4:0] pb = (is_io ? ir[15:11] ^ 5'd1 : ir[11:7]) ^ pinx[xf];
-  wire [3:0] hidx = (lag > 5'd15) ? 4'd15 : lag[3:0];
+  wire [4:0] hidx = (lag > 5'd15) ? 5'd15 : lag;
   wire [31:0] snap = hist[hidx];           // every pin, as it was at time t
   wire s_a = snap[pa];
   wire s_b = snap[pb];
@@ -164,27 +207,50 @@ module moirai_core #(
   wire        i_bit = (ir[2] ? ~(s_a ^ line[xf]) : s_a) ^ ir[5];
   wire        m_bit = is_in ? i_bit : o_bit;          // bit seen by the run monitor
 
-  reg  [23:0] w0, w1, wz;
+  // wide I/O: 2, 4, 8 or 16 adjacent pins in one instruction
+  wire [1:0]  wc    = ir[3:2];
+  wire [4:0]  wk    = 5'd2 << wc;
+  wire [15:0] wmask = (wc == 2'd0) ? 16'h0003 : (wc == 2'd1) ? 16'h000f :
+                      (wc == 2'd2) ? 16'h00ff : 16'hffff;
+  wire [15:0] wtop  = (wc == 2'd0) ? {14'd0, va[15:14]} : (wc == 2'd1) ? {12'd0, va[15:12]} :
+                      (wc == 2'd2) ? {8'd0, va[15:8]} : va;
+  wire [15:0] wgrp  = ir[6] ? wtop : va;              // bit d goes to pin pa + d
+  /* verilator lint_off UNUSEDSIGNAL */
+  wire [31:0] wsh   = snap >> pa;
+  /* verilator lint_on UNUSEDSIGNAL */
+  wire [15:0] win   = wsh[15:0] & wmask;
+  reg  [15:0] wo_next, wi_next;
   always @* begin
-    w0 = 24'd0; w1 = 24'd0; wz = 24'd0;
-    if (xv && op == O_PIN) begin
-      for (i = 0; i < 24; i = i + 1) begin
-        if (pa == i[4:0]) begin
-          if (ir[6:5] == 2'd0) w0[i] = 1'b1;
-          if (ir[6:5] == 2'd1) w1[i] = 1'b1;
-          if (ir[6:5] == 2'd2) wz[i] = 1'b1;
-        end
-        if (pb == i[4:0]) begin
-          if (ir[13:12] == 2'd0) w0[i] = 1'b1;
-          if (ir[13:12] == 2'd1) w1[i] = 1'b1;
-          if (ir[13:12] == 2'd2) wz[i] = 1'b1;
-        end
+    case ({ir[6], wc})
+      3'b000: begin wo_next = {2'd0, va[15:2]};  wi_next = {win[1:0], va[15:2]}; end
+      3'b001: begin wo_next = {4'd0, va[15:4]};  wi_next = {win[3:0], va[15:4]}; end
+      3'b010: begin wo_next = {8'd0, va[15:8]};  wi_next = {win[7:0], va[15:8]}; end
+      3'b100: begin wo_next = {va[13:0], 2'd0};  wi_next = {va[13:0], win[1:0]}; end
+      3'b101: begin wo_next = {va[11:0], 4'd0};  wi_next = {va[11:0], win[3:0]}; end
+      3'b110: begin wo_next = {va[7:0], 8'd0};   wi_next = {va[7:0], win[7:0]};  end
+      default: begin wo_next = va;               wi_next = win; end
+    endcase
+  end
+
+  reg [47:0] wcode;
+  always @* begin : wcode_blk
+    integer k;
+    reg [4:0] d;
+    reg [1:0] c1, c2;
+    wcode = 48'd0;
+    for (k = 0; k < 24; k = k + 1) begin
+      d  = k[4:0] - pa;
+      c1 = 2'd0; c2 = 2'd0;
+      if (xv && op == O_PIN) begin
+        if (pa == k[4:0]) c1 = 2'd3 - ir[6:5];
+        if (pb == k[4:0]) c2 = 2'd3 - ir[13:12];
+      end else if (xv && is_out) begin
+        if (pa == k[4:0])          c1 = o_lvl ? 2'd2 : 2'd3;
+        if (ir[3] && pb == k[4:0]) c2 = o_lvl ? 2'd3 : 2'd2;
+      end else if (xv && is_wout) begin
+        if (k[4:0] >= pa && d < wk) c1 = ir[1] ? 2'd1 : wgrp[d[3:0]] ? 2'd2 : 2'd3;
       end
-    end else if (xv && is_out) begin
-      for (i = 0; i < 24; i = i + 1) begin
-        if (pa == i[4:0])          begin w0[i] = ~o_lvl; w1[i] = o_lvl;  end
-        if (ir[3] && pb == i[4:0]) begin w0[i] = o_lvl;  w1[i] = ~o_lvl; end
-      end
+      wcode[2*k +: 2] = (c1 > c2) ? c1 : c2;
     end
   end
 
@@ -192,7 +258,10 @@ module moirai_core #(
   wire [3:0] cond  = ir[17:14];
   wire       vaz   = (va == 16'd0);
   wire [1:0] ch    = ir[11:10] ^ xf;
+  wire [1:0] chb   = ir[10:9] ^ xf;
   wire       rhit  = (run[xf] == ir[11:9]) & (~ir[12] | lastb[xf]);
+  wire       is_jempty = (op == O_BR) & (cond == 4'd12);
+  wire       is_jpin   = (op == O_BR) & (cond == 4'd5 | cond == 4'd6);
   reg        taken;
   always @* begin
     case (cond)
@@ -203,26 +272,17 @@ module moirai_core #(
       4'd4:  taken = (va != 16'd1);           // decrement, loop until zero
       4'd5:  taken = s_a;
       4'd6:  taken = ~s_a;
-      4'd7:  taken = xT;
-      4'd8:  taken = ~xT;
+      4'd7:  taken = xfl;
+      4'd8:  taken = ~xfl;
       4'd9:  taken = rhit;
       4'd10: taken = ~rhit;
       4'd11: taken = va[15];
-      4'd12: taken = ~tx_ne[ir[10:9] ^ xf];
+      4'd12: taken = ~tx_ne[chb];
       4'd13: taken = 1'b1;                    // CALL: ra <= pc+1
       4'd14: taken = 1'b1;                    // JR ra
       default: taken = lastb[xf];
     endcase
   end
-
-  wire       looping = (lb != 2'd0) & (xn != 5'd0);
-  wire [8:0] back    = (lb == 2'd1) ? 9'd0 : (lb == 2'd2) ? 9'd1 : 9'd3;
-  wire [8:0] pcp1    = xpc + 9'd1;
-  wire       br_t    = (op == O_BR) & taken;
-  wire       cut_j   = (op == O_CUT) & ir[9];
-  wire [8:0] npc     = looping ? xpc - back :
-                       (br_t & cond == 4'd14) ? va[8:0] :
-                       (br_t | cut_j) ? ir[8:0] : pcp1;
 
   // ------------------------------------------------------------------ FIFOs
   wire is_pop   = (op == O_FIFO) & ~ir[17];
@@ -230,9 +290,42 @@ module moirai_core #(
   wire pop_ok   = tx_ne[ch];
   wire pop_wait = is_pop & ~pop_ok & ~ir[8];
   wire [7:0] txd = tx_data[8*ch +: 8];
-  assign tx_pop  = (xv & is_pop & pop_ok) ? (4'd1 << ch) : 4'd0;
-  assign rx_push = (xv & is_push & ~rx_full[ch]) ? (4'd1 << ch) : 4'd0;
-  assign rx_data = ir[16] ? va[15:8] : va[7:0];
+
+  // --------------------------------------------- records, memory and retry
+  wire rec_obs   = cfg_det & ((is_pop & (pop_ok | ir[8])) | is_jempty);
+  wire rec_sig   = cfg_mark & is_sig;
+  wire rec_frz   = is_tape & ir[0];
+  wire needs_rec = is_push | rec_obs | rec_sig | rec_frz;
+  wire retry     = xv & ((needs_rec & ~rec_free) | (is_tget & ~dm_hit) | (is_tput & ~dm_put_free));
+  wire fx        = xv & ~retry;               // the instruction takes effect
+
+  assign rec_v    = fx & needs_rec;
+  assign rec_t    = xt;
+  assign rec_kind = is_push ? {ir[9], ~ir[9], ch} :            // 4+ch bytes, 8+ch words
+                    rec_obs ? {2'b11, is_jempty ? chb : ch} : 4'd3;
+  assign rec_data = is_push ? (ir[9] ? va : {8'd0, ir[16] ? va[15:8] : va[7:0]}) :
+                    rec_obs ? (is_jempty ? {6'd0, tx_ne[chb], ~tx_ne[chb], 8'd0} :
+                               pop_ok    ? {8'd0, txd} : 16'h0100) :
+                    rec_sig ? {3'd0, ir[3:0], xpc} : {3'd2, xth, xpc};
+  assign tape_arm    = fx & is_tape & ir[1];
+
+  assign tx_pop  = (fx & is_pop & pop_ok) ? (4'd1 << ch) : 4'd0;
+
+  assign dm_addr    = mp[xf];
+  assign dm_pf      = xv & (is_tget | is_seek);
+  assign dm_pf_addr = is_seek ? va[MW-1:0] : dm_hit ? mp[xf] + 1'b1 : mp[xf];
+  assign dm_put     = fx & is_tput;
+  assign dm_d       = va;
+
+  wire       looping = (lb != 2'd0) & (xn != 5'd0);
+  wire [8:0] back    = (lb == 2'd1) ? 9'd0 : (lb == 2'd2) ? 9'd1 : 9'd3;
+  wire [8:0] pcp1    = xpc + 9'd1;
+  wire       br_t    = (op == O_BR) & taken;
+  wire       cut_j   = (op == O_CUT) & ir[9];
+  wire [8:0] npc     = retry ? xpc :
+                       looping ? xpc - back :
+                       (br_t & cond == 4'd14) ? va[8:0] :
+                       (br_t | cut_j) ? ir[8:0] : pcp1;
 
   // ---------------------------------------------------------- time advance
   wire [15:0] dreg = (aa[5:4] == 2'd0) ? vb : (aa[5:4] == 2'd1) ? {1'b0, vb[15:1]} :
@@ -240,27 +333,27 @@ module moirai_core #(
   wire [15:0] dly  = (am == A_REG) ? dreg : {9'd0, aa};
   wire        is_t = (am == A_IMM) | (am == A_REG);
   wire        is_w = (am != A_IMM) & (am != A_REG) & (am != A_SYS);
-  wire        cont = xv & ~pop_wait & (am == A_IMM) & (aa == 7'd0);
-  wire        ended = xv & ~pop_wait & (am == A_SYS) & ~aa[0];
-  wire        joins = xv & ~pop_wait & (am == A_SYS) &  aa[0];
+  wire        cont  = fx & ~pop_wait & (am == A_IMM) & (aa == 7'd0);
+  wire        ended = fx & ~pop_wait & (am == A_SYS) & ~aa[0];
+  wire        joins = fx & ~pop_wait & (am == A_SYS) &  aa[0];
 
   // Look back through the history: did the awaited event already happen?
   wire [4:0] wpin = aa[4:0] ^ pinx[xf];
   reg        hfound;
   reg [3:0]  hk;
-  reg        hc, hpv;
-  always @* begin
+  always @* begin : hist_blk
+    integer k;
+    reg hc, hpv;
     hfound = 1'b0; hk = 4'd0;
-    hc = 1'b0; hpv = 1'b0;
-    for (j = 0; j < HD-1; j = j + 1) begin          // later j = earlier in time
-      hc  = hist[j][wpin];
-      hpv = hist[j+1][wpin];
+    for (k = 0; k < HD-1; k = k + 1) begin          // later k = earlier in time
+      hc  = hist[k][wpin];
+      hpv = hist[k+1][wpin];
       case (am)
-        A_POS: if (j[4:0] < lag  &&  hc && !hpv) begin hfound = 1'b1; hk = j[3:0]; end
-        A_NEG: if (j[4:0] < lag  && !hc &&  hpv) begin hfound = 1'b1; hk = j[3:0]; end
-        A_ANY: if (j[4:0] < lag  &&  hc != hpv)  begin hfound = 1'b1; hk = j[3:0]; end
-        A_HI:  if (j[4:0] <= lag &&  hc)         begin hfound = 1'b1; hk = j[3:0]; end
-        A_LO:  if (j[4:0] <= lag && !hc)         begin hfound = 1'b1; hk = j[3:0]; end
+        A_POS: if (k[4:0] < lag  &&  hc && !hpv) begin hfound = 1'b1; hk = k[3:0]; end
+        A_NEG: if (k[4:0] < lag  && !hc &&  hpv) begin hfound = 1'b1; hk = k[3:0]; end
+        A_ANY: if (k[4:0] < lag  &&  hc != hpv)  begin hfound = 1'b1; hk = k[3:0]; end
+        A_HI:  if (k[4:0] <= lag &&  hc)         begin hfound = 1'b1; hk = k[3:0]; end
+        A_LO:  if (k[4:0] <= lag && !hc)         begin hfound = 1'b1; hk = k[3:0]; end
         default: ;
       endcase
     end
@@ -268,27 +361,45 @@ module moirai_core #(
 
   // Families
   reg [NT-1:0] desc, pdesc, freev, isjoin;
-  always @* for (i = 0; i < NT; i = i + 1) begin
-    desc[i]   = (st[i] != S_FREE) & anc[i][xth];
-    pdesc[i]  = (st[i] != S_FREE) & anc[i][par[xth]];
-    freev[i]  = (st[i] == S_FREE);
-    isjoin[i] = (st[i] == S_JOIN);
+  always @* begin : fam_blk
+    integer k;
+    for (k = 0; k < NT; k = k + 1) begin
+      desc[k]   = (st[k] != S_FREE) & anc[k][xth];
+      pdesc[k]  = (st[k] != S_FREE) & anc[k][par[xth]];
+      freev[k]  = (st[k] == S_FREE);
+      isjoin[k] = (st[k] == S_JOIN);
+    end
   end
   assign active = ~freev;
   wire [NT-1:0] me      = {{(NT-1){1'b0}}, 1'b1} << xth;
   wire          has_par = anc[xth][par[xth]];
-  wire          usurp   = xv & (op == O_CUT) & ir[16] & has_par;
-  wire [NT-1:0] victims = ~(xv & op == O_CUT) ? {NT{1'b0}} : ~ir[16] ? desc :
+  wire          is_cut  = fx & (op == O_CUT);
+  wire          usurp   = is_cut & ir[16] & has_par;
+  wire [NT-1:0] victims = ~is_cut ? {NT{1'b0}} : ~ir[16] ? desc :
                           has_par ? (pdesc | ({{(NT-1){1'b0}}, 1'b1} << par[xth])) & ~me & ~desc
                                   : {NT{1'b0}};
   reg [TW-1:0] fslot;
-  always @* begin
+  always @* begin : slot_blk
+    integer k;
     fslot = {TW{1'b0}};
-    for (i = NT-1; i >= 0; i = i - 1) if (freev[i]) fslot = i[TW-1:0];
+    for (k = NT-1; k >= 0; k = k - 1) if (freev[k]) fslot = k[TW-1:0];
   end
   wire any_free = |freev;
-  wire do_spin  = xv & (op == O_SPIN);
+  wire do_spin  = fx & (op == O_SPIN);
   assign spawn_ack = spawn_req & any_free & ~do_spin;
+
+  // END wakes a joining ancestor that has no other descendant left
+  reg [NT-1:0] jwake;
+  always @* begin : join_blk
+    integer a, k;
+    reg other;
+    for (a = 0; a < NT; a = a + 1) begin
+      other = 1'b0;
+      for (k = 0; k < NT; k = k + 1)
+        if (k[TW-1:0] != xth && st[k] != S_FREE && anc[k][a]) other = 1'b1;
+      jwake[a] = isjoin[a] & anc[xth][a] & ~other;
+    end
+  end
 
   // A join must see the family as this same instruction leaves it.
   wire childless = (desc == {NT{1'b0}} & ~(do_spin & any_free)) | (op == O_CUT & ~ir[16]);
@@ -298,8 +409,11 @@ module moirai_core #(
   // ------------------------------------------------------------ thread pick
   // Oldest logical time first, then lowest id.
   reg [NT-1:0] rdy;
-  always @* for (i = 0; i < NT; i = i + 1)
-    rdy[i] = (st[i] == S_READY) & ~(xv & xth == i[TW-1:0]) & ~(dv & dth == i[TW-1:0]);
+  always @* begin : rdy_blk
+    integer k;
+    for (k = 0; k < NT; k = k + 1)
+      rdy[k] = (st[k] == S_READY) & ~(xv & xth == k[TW-1:0]) & ~(dv & dth == k[TW-1:0]);
+  end
   wire [5:0] key [0:2*NT-1];
   wire [TW-1:0] kid [0:2*NT-1];
   generate
@@ -326,8 +440,8 @@ module moirai_core #(
   wire       q_jump = (q_op == O_BR & (imem_q[17:14] == 4'd0 | imem_q[17:14] == 4'd13 |
                                      (imem_q[17:14] != 4'd14 & imem_q[8:0] <= dpc)))
                     | (q_op == O_CUT & imem_q[9]);
-  wire       q_loop = (q_op == O_PIN | q_op == O_OUT | q_op == O_IN | q_op == O_OUTC | q_op == O_INC | q_op == O_OUTS)
-                    & (imem_q[17:16] != 2'd0);
+  wire       q_loop = (q_op == O_PIN | q_op == O_OUT | q_op == O_IN | q_op == O_OUTC |
+                       q_op == O_INC | q_op == O_OUTS | q_op == O_WIO) & (imem_q[17:16] != 2'd0);
   wire [8:0] q_next = q_jump ? imem_q[8:0] :
                       q_loop ? dpc - ((imem_q[17:16] == 2'd1) ? 9'd0 : (imem_q[17:16] == 2'd2) ? 9'd1 : 9'd3)
                              : dpc + 9'd1;
@@ -338,15 +452,18 @@ module moirai_core #(
   // is ready, is by definition next.  It runs on without a gap.
   // The same holds for an edge found in the history.
   wire past    = (am == A_IMM) ? (aa != 7'd0) & (aa < {2'd0, lag}) : is_w & hfound & (hk != 4'd0);
-  wire step_ok = xv & ~pop_wait & past &
+  wire step_ok = fx & ~pop_wait & past &
                  (op != O_SPIN) & (op != O_CUT) & ~(|rdy) & ~(dv & dth != xth);
-  wire runs    = cont | step_ok;
+  wire runs    = cont | step_ok | retry;
 
   wire redo = xv & ~runs & (at_once | do_spin | ended | (op == O_CUT) | pop_wait);
 
-  wire wrong  = runs & ~(dv & dpc == npc);
+  // D must hold this thread's next instruction; after a retry it may hold another thread's
+  wire wrong  = runs & ~(dv & (dth == xth) & (dpc == npc));
   wire drop   = xv & ~runs & dv & (dth == xth);             // it did not run on after all
-  wire q_step = ((imem_q[27:25] == A_IMM) ? (imem_q[24:22] == 3'd0) : (imem_q[27:25] != A_REG & imem_q[27:25] != A_SYS)) & (q_op != O_SPIN) & (q_op != O_CUT);
+  wire q_step = ((imem_q[27:25] == A_IMM) ? (imem_q[24:22] == 3'd0)
+                                          : (imem_q[27:25] != A_REG & imem_q[27:25] != A_SYS))
+                & (q_op != O_SPIN) & (q_op != O_CUT);
   wire follow = dv & ~drop & (~q_block | (q_step & ~pick_v));
   // SPIN and CUT change the ready set; a pick in the same cycle would not see it.
   wire pick_ok = pick_v & ~(xv & (op == O_SPIN | op == O_CUT));
@@ -364,12 +481,17 @@ module moirai_core #(
     case (op)
       O_OUT: begin we = ~ir[4]; wd = ir[6] ? {va[14:0], 1'b0} : {1'b0, va[15:1]}; end
       O_IN:  begin we = ~ir[4]; wd = ir[6] ? {va[14:0], i_bit} : {i_bit, va[15:1]}; end
+      O_WIO: begin
+        we = ~ir[4] & (ir[5] | (~ir[1] & wc != 2'd3));
+        wd = ir[5] ? wi_next : wo_next;
+      end
       O_BR:  begin
         we = (cond == 4'd4) | (cond == 4'd13);
         wd = (cond == 4'd4) ? va - 16'd1 : {7'd0, pcp1};
       end
       O_LDI: begin we = 1'b1; wa = rmap(xf, ir[27:24]); wd = ir[15:0]; end
       O_FIFO: begin we = is_pop & pop_ok; wd = {txd, txd}; end
+      O_MISC: begin we = is_tget; wd = dm_q; end
       O_ALU: begin
         we = 1'b1;
         case (ir[17:14])
@@ -389,26 +511,26 @@ module moirai_core #(
       end
       default: ;
     endcase
-    we = we & xv;
+    we = we & fx;
   end
 
   // ------------------------------------------------------------------ flags
-  reg nT;
+  reg nfl;
   always @* begin
-    nT = xT;
+    nfl = xfl;
     case (op)
-      O_IN:  nT = ir[3] ? (s_a == s_b) : i_bit;
-      O_INC: nT = xT | (i_bit != cb);
+      O_IN:  nfl = ir[3] ? (s_a == s_b) : i_bit;
+      O_INC: nfl = xfl | (i_bit != cb);
       O_ALU: case (ir[17:14])
-        4'd9:  nT = (va == src);
-        4'd10: nT = (va < src);
-        4'd11: nT = va[src[3:0]];
-        4'd15: nT = ^(va & src);
+        4'd9:  nfl = (va == src);
+        4'd10: nfl = (va < src);
+        4'd11: nfl = va[src[3:0]];
+        4'd15: nfl = ^(va & src);
         default: ;
       endcase
-      O_FIFO: if (ir[8] & is_pop) nT = pop_ok;
-      O_SPIN: nT = any_free;
-      O_SYS: if (ir[17:14] == 4'd7) nT = ir[0];
+      O_FIFO: if (ir[8] & is_pop) nfl = pop_ok;
+      O_SPIN: nfl = any_free;
+      O_SYS: if (ir[17:14] == 4'd7) nfl = ir[0];
       default: ;
     endcase
   end
@@ -422,20 +544,25 @@ module moirai_core #(
   wire [31:0] csh   = {crc[xf][30:0], 1'b0};
   wire        c_in  = (is_in ? i_bit : o_raw) ^ cb;
 
+  wire [47:0] cur = fut[now[FW-1:0]];
+  wire [47:0] slot_m = wmerge(fut[slot], wcode);
+  wire        go  = dv & ~wrong & ~redo & ~drop;      // D moves into X
+
   // ------------------------------------------------------------- sequential
-  always @(posedge clk or negedge rst_n) begin
+  always @(posedge clk or negedge rst_n) begin : seq_blk
+    integer i;
     if (!rst_n) begin
       now <= 16'd0;
       dv <= 1'b0; dnew <= 1'b0; dth <= {TW{1'b0}}; dpc <= 9'd0; ir <= 32'd0;
-      xv <= 1'b0; xth <= {TW{1'b0}}; xpc <= 9'd0; xt <= 16'd0; xn <= 5'd0; xT <= 1'b0; xf <= 2'd0;
+      xv <= 1'b0; xth <= {TW{1'b0}}; xpc <= 9'd0; xt <= 16'd0; xn <= 5'd0; xfl <= 1'b0; xf <= 2'd0;
       pin_o <= 16'd0; pin_oe <= 16'd0; vlow <= 8'd0;
-      ev_late <= 1'b0; ev_spin <= 1'b0; ev_ovf <= 1'b0; sig <= 4'd0;
+      ev_late <= 1'b0; ev_spin <= 1'b0; sig <= 4'd0; max_lag <= 5'd0;
       for (i = 0; i < HD; i = i + 1) hist[i] <= 32'd0;
-      for (i = 0; i < FD; i = i + 1) begin f0[i] <= 24'd0; f1[i] <= 24'd0; fz[i] <= 24'd0; end
+      for (i = 0; i < FD; i = i + 1) fut[i] <= 48'd0;
       for (i = 0; i < 32; i = i + 1) rf[i] <= 16'd0;
       for (i = 0; i < 4; i = i + 1) begin
         crc[i] <= 32'd0; poly[i] <= 32'd0; run[i] <= 3'd0;
-        lastb[i] <= 1'b0; line[i] <= 1'b0; pinx[i] <= 5'd0;
+        lastb[i] <= 1'b0; line[i] <= 1'b0; pinx[i] <= 5'd0; mp[i] <= {MW{1'b0}};
       end
       for (i = 0; i < NT; i = i + 1) begin
         st[i] <= S_FREE; pc[i] <= 9'd0; tm[i] <= 16'd0; cnt[i] <= 5'd0; tf[i] <= 1'b0;
@@ -443,7 +570,8 @@ module moirai_core #(
       end
     end else begin
       now <= now + 16'd1;
-      ev_late <= 1'b0; ev_spin <= 1'b0; ev_ovf <= 1'b0; sig <= 4'd0;
+      ev_late <= 1'b0; ev_spin <= 1'b0; sig <= 4'd0;
+      if (clr_stat) max_lag <= 5'd0;
 
       // inputs: hist[k] holds the pins as they were at logical time now-k
       hist[0] <= pins_now;
@@ -451,20 +579,20 @@ module moirai_core #(
 
       // outputs: apply this cycle's slot, then clear it for reuse
       for (i = 0; i < 16; i = i + 1) begin
-        if      (f0[now[FW-1:0]][i]) begin pin_o[i] <= 1'b0; pin_oe[i] <= 1'b1; end
-        else if (f1[now[FW-1:0]][i]) begin pin_o[i] <= 1'b1; pin_oe[i] <= ~cfg_od[i]; end
-        else if (fz[now[FW-1:0]][i]) pin_oe[i] <= 1'b0;
+        case (cur[2*i +: 2])
+          2'd3: begin pin_o[i] <= 1'b0; pin_oe[i] <= 1'b1; end
+          2'd2: begin pin_o[i] <= 1'b1; pin_oe[i] <= ~cfg_od[i]; end
+          2'd1: pin_oe[i] <= 1'b0;
+          default: ;
+        endcase
       end
       for (i = 0; i < 8; i = i + 1) begin
-        if      (f0[now[FW-1:0]][16+i]) vlow[i] <= 1'b1;
-        else if (f1[now[FW-1:0]][16+i] | fz[now[FW-1:0]][16+i]) vlow[i] <= 1'b0;
+        if      (cur[2*(16+i) +: 2] == 2'd3) vlow[i] <= 1'b1;
+        else if (cur[2*(16+i) +: 2] != 2'd0) vlow[i] <= 1'b0;
       end
       for (i = 0; i < FD; i = i + 1) begin
-        if (i[FW-1:0] == now[FW-1:0]) begin
-          f0[i] <= 24'd0; f1[i] <= 24'd0; fz[i] <= 24'd0;
-        end else if (i[FW-1:0] == slot) begin
-          f0[i] <= f0[i] | w0; f1[i] <= f1[i] | w1; fz[i] <= fz[i] | wz;
-        end
+        if (i[FW-1:0] == now[FW-1:0])  fut[i] <= 48'd0;
+        else if (i[FW-1:0] == slot)    fut[i] <= slot_m;
       end
 
       // waits that need no issue slot
@@ -479,6 +607,7 @@ module moirai_core #(
             st[i] <= S_READY; tm[i] <= now;
           end
           S_POP: if (tx_ne[wp[i][1:0]]) begin st[i] <= S_READY; tm[i] <= now; end
+          S_JOIN: if (ended & jwake[i]) begin st[i] <= S_READY; tm[i] <= xt; end
           default: ;
         endcase
       end
@@ -493,10 +622,14 @@ module moirai_core #(
       if (we) rf[wa] <= wd;
 
       if (xv) begin
-        if ((is_out | op == O_PIN) & late) ev_late <= 1'b1;
-        if (is_in & lag > 5'd15) ev_late <= 1'b1;
-        if (is_push & rx_full[ch]) ev_ovf <= 1'b1;
-        if (op == O_SIG) sig <= ir[3:0];
+        if ((is_out | is_wout | pin_wr) & late) ev_late <= 1'b1;
+        if ((is_in | is_win | is_jpin) & lag > 5'd15) ev_late <= 1'b1;
+        if (is_w & (lag > 5'd16 | ((am == A_HI | am == A_LO) & lag > 5'd15))) ev_late <= 1'b1;
+        if (lag > max_lag & ~clr_stat) max_lag <= lag;
+      end
+
+      if (fx) begin
+        if (is_sig) sig <= ir[3:0];
 
         // per-frame line monitors
         if (is_io & ir[2]) line[xf] <= is_in ? s_a : o_lvl;
@@ -516,6 +649,8 @@ module moirai_core #(
           4'd5: pinx[xf] <= ir[4:0];
           default: ;
         endcase
+        if (is_seek)           mp[xf] <= va[MW-1:0];
+        if (is_tget | is_tput) mp[xf] <= mp[xf] + 1'b1;
 
         // SPIN
         if (do_spin) begin
@@ -530,7 +665,7 @@ module moirai_core #(
         if (!runs) begin
           pc[xth]  <= pop_wait ? xpc : npc;
           tm[xth]  <= pop_wait ? xt : nt;
-          cnt[xth] <= nn; tf[xth] <= nT; fr[xth] <= nf;
+          cnt[xth] <= nn; tf[xth] <= nfl; fr[xth] <= nf;
           wm[xth]  <= am; wp[xth] <= pop_wait ? {3'd0, ch} : wpin;
           st[xth]  <= pop_wait ? S_POP : ended ? S_FREE : at_once ? S_READY :
                       is_t ? S_TIMER : is_w ? S_PIN : S_JOIN;
@@ -544,17 +679,8 @@ module moirai_core #(
             if (desc[i]) anc[i][par[xth]] <= 1'b0;
         end
 
-        // END: forget this thread's id, and wake a joiner left without children
-        if (ended) for (i = 0; i < NT; i = i + 1) begin
-          anc[i][xth] <= 1'b0;
-          if (isjoin[i] & anc[xth][i]) begin : jw
-            reg other;
-            other = 1'b0;
-            for (j = 0; j < NT; j = j + 1)
-              if (j[TW-1:0] != xth && st[j] != S_FREE && anc[j][i]) other = 1'b1;
-            if (!other) begin st[i] <= S_READY; tm[i] <= xt; end
-          end
-        end
+        // END: forget this thread's id (a joiner left without children wakes above)
+        if (ended) for (i = 0; i < NT; i = i + 1) anc[i][xth] <= 1'b0;
       end
 
       // F -> D
@@ -564,22 +690,22 @@ module moirai_core #(
       else             begin dth <= pick; dpc <= pc[pick]; dnew <= 1'b1; end
 
       // D -> X
-      xv <= dv & ~wrong & ~redo & ~drop;
+      xv <= go;
       ir <= imem_q;
-      if (dv & ~wrong & ~redo & ~drop) begin
+      if (go) begin
         xth <= dth; xpc <= dpc;
       end
-      if (dv & ~wrong & ~redo & ~drop & dnew) begin
-        xt <= tm[dth]; xn <= cnt[dth]; xT <= tf[dth]; xf <= fr[dth];
-      end else if (xv) begin
-        xn <= nn; xT <= nT; xf <= nf;
+      if (go & dnew) begin
+        xt <= tm[dth]; xn <= cnt[dth]; xfl <= tf[dth]; xf <= fr[dth];
+      end else if (fx) begin
+        xn <= nn; xfl <= nfl; xf <= nf;
         if (step_ok) xt <= nt;
       end
 
       if (kill_all) begin
         xv <= 1'b0; dv <= 1'b0;
         for (i = 0; i < NT; i = i + 1) st[i] <= S_FREE;
-        for (i = 0; i < FD; i = i + 1) begin f0[i] <= 24'd0; f1[i] <= 24'd0; fz[i] <= 24'd0; end
+        for (i = 0; i < FD; i = i + 1) fut[i] <= 48'd0;
         pin_oe <= 16'd0; vlow <= 8'd0;
       end
     end

@@ -12,11 +12,18 @@ Advance (what happens to this thread's logical time after the effect):
    join                       wait until every descendant has finished
 loop0 / loop1 / loop3: if the loop counter (setn) is not spent, repeat from
 this instruction / the one before / three before.
+
+Wide I/O moves 2, 4, 8 or 16 bits between a register and adjacent pins:
+   outw pin, r, width [msb] [hold]     inw pin, r, width [msb] [hold]     relw pin, width
+Data memory, 1024 halves of 16 bits, one pointer per frame:
+   seek r      tget r      tput r
+Trace:  push r, ch [, hi]   pushw r, ch   sig n   freeze   arm
 """
 import re, sys, argparse
 
 OPS = dict(pin=0, out=1, **{'in': 2}, br=3, alu=4, ldi=5, spin=6, cut=7, usurp=7,
-           pop=8, push=8, setn=9, sys=10, outc=11, inc=12, outs=13, sig=14, nop=15)
+           pop=8, push=8, setn=9, sys=10, outc=11, inc=12, outs=13, wio=14, misc=15)
+MISC = dict(seek=2, tget=3, tput=4)
 CONDS = dict(jmp=0, jz=1, jnz=2, jb0=3, djnz=4, jhi=5, jlo=6, jt=7, jnt=8, jrun=9,
              jnrun=10, jneg=11, jempty=12, call=13, jr=14, jlast=15)
 ALU = dict(mov=0, add=1, sub=2, xand=3, xor_=5, shl=6, shr=7, since=8, teq=9, tlt=10,
@@ -81,7 +88,7 @@ class Asm:
         a = [x.strip() for x in p[1].split(',')] if len(p) > 1 else []
         adv = am << 25 | aa << 18
         if lb and op == 'nop': return adv | lb << 16 | 3 << 12 | 3 << 5      # a pin write that writes nothing
-        if lb and op not in ('pin', 'out', 'in', 'outc', 'inc', 'outs'): raise AsmError('loop not allowed here')
+        if lb and op not in ('pin', 'out', 'in', 'outc', 'inc', 'outs', 'outw', 'inw'): raise AsmError('loop not allowed here')
         base = lambda o: o << 28 | adv | lb << 16
         if op == 'nop': return base(15)
         if op == 'pin':
@@ -96,6 +103,16 @@ class Asm:
             if op in ('out', 'in'): w |= s.reg(rest.pop(0)) << 7
             for f in ' '.join(rest).split(): w |= 1 << FL[f]
             return w
+        if op in ('outw', 'inw', 'relw'):
+            w = base(14) | s.num(a[0], 32) << 11
+            if op == 'relw': wd = a[1]; fl = ''; w |= 1 << 1 | 1 << 4
+            else: w |= s.reg(a[1]) << 7; wd, *rest = a[2].split(); fl = ' '.join(rest + a[3:])
+            try: w |= {2: 0, 4: 1, 8: 2, 16: 3}[s.num(wd)] << 2
+            except KeyError: raise AsmError('width must be 2, 4, 8 or 16') from None
+            for f in fl.split(): w |= 1 << dict(msb=6, hold=4)[f]
+            return w | (op == 'inw') << 5
+        if op in MISC: return base(15) | MISC[op] << 14 | s.reg(a[0]) << 10
+        if op in ('freeze', 'arm'): return base(15) | 5 << 14 | (1 if op == 'freeze' else 2)
         if op == 'ldi':
             if am or aa: raise AsmError('ldi cannot advance time')
             return 5 << 28 | s.reg(a[0]) << 24 | (s.num(a[1]) & 0xffff)
@@ -123,9 +140,9 @@ class Asm:
             w = base(7) | (op == 'usurp') << 16
             if a: w |= 1 << 9 | s.num(a[0], 512)
             return w
-        if op in ('pop', 'push'):
+        if op in ('pop', 'push', 'pushw'):
             w = base(8) | s.reg(a[0]) << 12 | s.num(a[1], 4) << 10
-            if op == 'push': w |= 1 << 17 | ('hi' in a[2:]) << 16
+            if op != 'pop': w |= 1 << 17 | ('hi' in a[2:]) << 16 | (op == 'pushw') << 9
             else: w |= ('try' in a[2:]) << 8
             return w
         if op == 'setn':
@@ -136,7 +153,7 @@ class Asm:
             w = base(10) | SYS[op] << 14
             if op in ('polyh', 'polyl'): return w | s.reg(a[0]) << 10
             return w | (s.num(a[0], 32) if a else 0)
-        if op == 'sig': return base(14) | s.num(a[0], 16)
+        if op == 'sig': return base(15) | 1 << 14 | s.num(a[0], 16)
         raise AsmError(f'unknown instruction {op}')
 
 def chains(words, origin=0):
@@ -150,10 +167,11 @@ def chains(words, origin=0):
     n = len(words); at = lambda pc: words[pc - origin] if 0 <= pc - origin < n else None
     starts = set(); edges = {}
     rets = [pc + 1 for pc in range(origin, origin + n) if at(pc) >> 28 == 3 and at(pc) >> 14 & 15 == 13]
+    SH = (0, 1, 2, 11, 12, 13, 14)                  # instructions with a loop field
     for pc in range(origin, origin + n):
         w = at(pc); op = w >> 28; am = 0 if op == 5 else w >> 25 & 7; aa = 0 if op == 5 else w >> 18 & 127
         nx = [pc + 1]
-        lb = w >> 16 & 3 if op in (0, 1, 2, 11, 12, 13) else 0
+        lb = w >> 16 & 3 if op in SH else 0
         if lb: nx.append(pc - (0, 0, 1, 3)[lb])
         if op == 3:
             c = w >> 14 & 15; nx = rets if c == 14 else [w & 511] if c in (0, 13) else nx + [w & 511]
@@ -171,9 +189,9 @@ def chains(words, origin=0):
             w = at(pc); op = w >> 28; c = w >> 14 & 15; tgt = w & 511; guess = pc + 1
             if op == 3 and c != 14 and (c in (0, 13) or tgt <= pc): guess = tgt
             if op == 7 and w >> 9 & 1: guess = tgt
-            if op in (0, 1, 2, 11, 12, 13) and w >> 16 & 3: guess = pc - (0, 0, 1, 3)[w >> 16 & 3]
+            if op in SH and w >> 16 & 3: guess = pc - (0, 0, 1, 3)[w >> 16 & 3]
             r = [(a + (x != guess), b and b + (x != guess)) for x in edges[pc] for a, b in [go(x, stack + (pc,))]]
-            wr = at(pc) >> 28 in (0, 1, 11, 13)
+            wr = at(pc) >> 28 in (0, 1, 11, 13) or (at(pc) >> 28 == 14 and not at(pc) >> 5 & 1)
             memo[pc] = (1 + max([x[0] for x in r], default=0), max([1 + x[1] for x in r if x[1]] + [int(wr)]))
         return memo[pc]
     return {pc: go(pc) for pc in sorted(starts | {origin})}

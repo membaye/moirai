@@ -6,7 +6,7 @@ SIM ?= icarus
 FST ?= -fst # Use more efficient FST format
 TOPLEVEL_LANG ?= verilog
 SRC_DIR = $(PWD)/../src
-PROJECT_SOURCES = project.v moirai_core.v moirai_host.v moirai_fifo.v moirai_imem.v
+PROJECT_SOURCES = project.v moirai_sys.v moirai_core.v moirai_tape.v moirai_ram.v moirai_host.v moirai_fifo.v
 
 ifneq ($(GATES),yes)
 
@@ -33,7 +33,7 @@ VERILOG_SOURCES += $(PWD)/gate_level_netlist.v
 
 endif
 
-# IHP's behavioural model of the program memory, for RTL and gate level
+# IHP's behavioural model of the two memories, for RTL and gate level
 VERILOG_SOURCES += $(PWD)/sram_model/RM_IHPSG13_1P_512x32_c2_bm_bist.v $(PWD)/sram_model/RM_IHPSG13_1P_core_behavioral_bm_bist.v
 COMPILE_ARGS    += -DFUNCTIONAL -DSIM
 

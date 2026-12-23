@@ -21,7 +21,7 @@ async def uart_recv(c, get, n, bit):
 @cocotb.test()
 async def host_port(dut):
     c = Chip(dut); await c.start()
-    assert (await c.rd(0))[0] == 0x4D
+    assert (await c.rd(0))[0] == 0x4E
     assert await c.flags() == 0
     assert (await c.rd(0x1c)) == [16]
     await c.send(2, [1, 2, 3]); assert (await c.rd(0x1e)) == [13]
@@ -41,7 +41,7 @@ async def spi_all_modes(dut):
     c = Chip(dut); await c.start(lat=11); R = random.Random(1)
     for mode, (A, B, IDLE) in enumerate([(0, 1, 0), (1, 0, 0), (1, 0, 1), (0, 1, 1)]):
         cpha = mode & 1; cpol = mode >> 1
-        await c.wr(0, [1]); L = await c.load('spi', A=A, B=B, IDLE=IDLE, HALF=12); await c.go(L['spi']); await c.clk(60)
+        await c.kill(); L = await c.load('spi', A=A, B=B, IDLE=IDLE, HALF=12); await c.go(L['spi']); await c.clk(60)
         reply = [R.randrange(256) for _ in range(5)]; tx = [R.randrange(256) for _ in range(5)]
         got = []; st = dict(p=(cpol, 1), n=0, sh=0)
         bits = [b >> i & 1 for b in reply for i in range(7, -1, -1)]
@@ -151,7 +151,7 @@ async def i2c_controller(dut):
     await c.send(0, [3, 0xA1]); assert await c.recv(0, 3) == [0x3C, 0x81, 0]
     await c.send(0, [2, 0x42]); assert await c.recv(0, 1) == [1]            # nobody home
     s['hang'] = True                                                        # clock held low for good
-    await c.wr(0, [1]); await c.go(L['ctrl']); await c.clk(50)
+    await c.kill(); await c.go(L['ctrl']); await c.clk(50)
     await c.send(0, [2, 0xA0, 0x55]); assert await c.recv(0, 1) == [2]
     assert (await c.flags()) & 0xE0 == 0
 
@@ -160,6 +160,7 @@ def fcs(d): return zlib.crc32(bytes(d)).to_bytes(4, 'little')
 @cocotb.test()
 async def ethernet_10base_t(dut):
     c = Chip(dut); await c.start(lat=16); L = await c.load('eth'); R = random.Random(5)
+    await c.trace_setup(split=384)                                          # words 0..383 hold a received frame
     c.set_ui(0, 0); await c.go(L['eth']); await c.clk(80)
     frame = [0xff] * 6 + [2, 0, 0, 0, 0, 1] + [8, 0] + [R.randrange(256) for _ in range(46)]
     wave = []; c.hooks = [lambda: wave.append(c.uo & 3)]
@@ -184,10 +185,16 @@ async def ethernet_10base_t(dut):
         bs = [b >> j & 1 for b in [0x55] * 7 + [0xD5] + data for j in range(8)]
         for b in bs: c.set_ui(0, 1 - b); await c.clk(3); c.set_ui(0, b); await c.clk(3)
         c.set_ui(0, 1); await c.clk(18); c.set_ui(0, 0); await c.clk(200)
-    short = [R.randrange(256) for _ in range(10)]; good = short + list(fcs(short))
-    await line(good); assert await c.recv(1, 14) == good; assert (await c.flags()) & 0xEF == 1
+    async def frame_in():
+        n = (await c.recv(1, 1, words=True))[0]
+        return [x for w in await c.mem_read(0, (n + 3) // 4) for x in w.to_bytes(4, 'little')][:n]
+    short = [R.randrange(256) for _ in range(11)]; good = short + list(fcs(short))        # an odd length
+    await line(good); assert await frame_in() == good; assert (await c.flags()) & 0xEF == 1
     await c.wr(0, [2]); bad = list(good); bad[3] ^= 4
-    await line(bad); assert await c.recv(1, 14) == bad; assert (await c.flags()) & 0xEF == 2
+    await line(bad); assert await frame_in() == bad; assert (await c.flags()) & 0xEF == 2
+    import os; n = 300 if os.environ.get('GATES') == 'yes' else 1514                       # gate level: a shorter one, to save an hour
+    await c.wr(0, [2]); big = [R.randrange(256) for _ in range(n)]; big += list(fcs(big))      # the largest frame there is
+    await line(big); assert await frame_in() == big; assert (await c.flags()) & 0xEF == 1
 
 def usb_bits(data, crc=True):
     """Bits after SYNC, with CRC16 (reference: bitwise, from the USB 2.0 definition) and stuffing."""
@@ -231,9 +238,9 @@ async def usb_low_speed(dut):
 async def autobaud_by_race(dut):
     c = Chip(dut); await c.start(); H = [480, 240, 80, 40]; text = b'The thread is spun, measured and cut.'
     for k in (3, 1, 0, 2):
-        await c.wr(0, [3]); c.set_ui(0, 1)
+        await c.kill(); c.set_ui(0, 1)
         L = await c.load('autobaud', **{f'H{i}': h for i, h in enumerate(H)}); await c.go(L['judge']); await c.clk(300)
-        await uart_send(c, 0, text[:14], H[k]); n = [(await c.rd(0x18 + i))[0] for i in range(4)]
+        await uart_send(c, 0, text[:14], H[k]); await c.poll(); n = [len(c.q[i]) for i in range(4)]
         assert [i for i in range(4) if n[i]] == [k], (k, n)
         got = bytes(await c.recv(k, n[k])); assert text[:14].endswith(got) and len(got) >= 8, got
 
@@ -273,3 +280,191 @@ async def self_test_on_internal_wires(dut):
     await c.send(2, [0xAB, 0xCD]); await c.send(1, [3, 0xA1]); assert await c.recv(1, 3) == [0xAB, 0xCD, 0]
     await c.send(1, [2, 0x20]); assert await c.recv(1, 1) == [1]
     assert int(dut.uio_oe.value) == 0; assert (await c.flags()) & 0xE0 == 0
+
+@cocotb.test()
+async def eeprom_emulator(dut):
+    """An I2C EEPROM whose contents live in the data memory, with the host looking in from the side."""
+    c = Chip(dut); await c.start(od=3, lat=14); L = await c.load('eeprom'); m = I2CMaster(c, 30)
+    await c.mem_write(0, [0] * 128)                                          # the 256 bytes, one per half word
+    await c.mem_write(8, [0x00BB00AA, 0x00DD00CC])                           # bytes 16..19, put there by the host
+    await c.go(L['ee']); await c.clk(60)
+    await m.start(); assert await m.wr(0xA0) == 0; assert await m.wr(0x40) == 0
+    for b in (0xDE, 0xAD, 0xBE, 0xEF): assert await m.wr(b) == 0
+    await m.stop()
+    await m.start(); assert await m.wr(0xA0) == 0; assert await m.wr(0x41) == 0           # set the address,
+    await m.start(); assert await m.wr(0xA1) == 0                                          # then read on from it
+    assert [await m.rd(True), await m.rd(True), await m.rd(False)] == [0xAD, 0xBE, 0xEF]; await m.stop()
+    await m.start(); assert await m.wr(0xA0) == 0; assert await m.wr(0x10) == 0
+    await m.start(); assert await m.wr(0xA1) == 0
+    assert [await m.rd(True), await m.rd(True), await m.rd(True), await m.rd(False)] == [0xAA, 0xBB, 0xCC, 0xDD]; await m.stop()
+    await m.start(); assert await m.wr(0x42) == 1; await m.stop()                          # another device's address
+    w = await c.mem_read(0x20, 2); assert [w[0] & 255, w[0] >> 16 & 255, w[1] & 255, w[1] >> 16 & 255] == [0xDE, 0xAD, 0xBE, 0xEF]
+    assert (await c.flags()) & 0xE0 == 0
+
+def i2c_decode(recs, scl=0, sda=1):
+    """I2C bytes from recorded pin levels: [(time of the ninth clock, byte, acknowledged)], and 'S'/'P' marks."""
+    out = []; p = None; n = 0; v = 0
+    for t, kind, d in recs:
+        if kind != 0 or t is None: continue
+        c, a = d >> scl & 1, d >> sda & 1
+        if p is not None:
+            if p[0] and c and p[1] and not a: out.append((t, 'S')); n = 0; v = 0
+            elif p[0] and c and not p[1] and a: out.append((t, 'P'))
+            elif not p[0] and c:
+                if n < 8: v = v << 1 | a; n += 1
+                else: out.append((t, v, not a)); n = 0; v = 0
+        p = (c, a)
+    return out
+
+@cocotb.test()
+async def trace_with_a_program_as_trigger(dut):
+    """The trace runs as a ring; a twelve-line sniffer thread freezes it when an I2C address gets no answer."""
+    import os, sys
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../tools')); from tape import to_vcd, describe
+    c = Chip(dut); await c.start(od=3, lat=14)
+    E = await c.load('eeprom'); S = await c.load('trig_nack', at=96); m = I2CMaster(c, 30)
+    await c.mem_write(0, [0x00110022] * 8)
+    await c.trace_setup(pins=0x0003, drive=0x0003, wrap=True, mark=True, split=384, post=6)   # a ring of 128 records
+    await c.go(E['ee'], 0); await c.go(S['sniff'], 1); await c.clk(60)
+    for k in range(6):                                                       # enough traffic to go round the ring
+        await m.start(); assert await m.wr(0xA0) == 0; assert await m.wr(k) == 0
+        await m.start(); assert await m.wr(0xA1) == 0; await m.rd(True); await m.rd(False); await m.stop()
+    wp, rp, st = await c.trace_state(); assert st & 0xC == 0, 'still running'
+    await m.start(); assert await m.wr(0x84) == 1; await m.stop()             # nobody at 0x42
+    await m.start(); assert await m.wr(0xA0) == 0; await m.stop()             # this comes too late to be recorded
+    wp, rp, st = await c.trace_state(); assert st & 0x8, 'frozen'
+    await c.poll(ack=False); recs = [r for r in c.trace if r[0] is not None]
+    assert 90 <= len(recs) <= 127, 'the ring went round: only the last records are left'
+    k = next(i for i, r in enumerate(recs) if r[1] == 3 and r[2] >> 13 == 2)   # the freeze mark
+    assert len(recs) - 1 - k == 6, 'six records after the trigger'
+    assert recs[k - 1][1] == 9 and recs[k - 1][2] == 0x84 and recs[k - 1][0] == recs[k][0]   # a word on channel 1 (frame 1)
+    bus = i2c_decode(recs[:k + 1]); last = [x for x in bus if x[1] not in ('S', 'P')][-1]
+    assert last[1:] == (0x84, False) and last[0] == recs[k][0], 'the mark carries the time of the ninth clock edge'
+    assert [x[1] for x in bus][-3:] == ['P', 'S', 0x84], 'the end of the transfer before it is there too'
+    to_vcd(recs, 'trace.vcd', names=dict(uio0='SCL', uio1='SDA'))
+    dut._log.info('last records: ' + ' | '.join(describe(r).strip() for r in recs[k - 3:k + 1]))
+
+@cocotb.test()
+async def record_on_chip_replay_in_model(dut):
+    """Record a session, then run the reference model from the recording: it must do exactly what the chip did."""
+    import os, sys
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../tools')); from replay import Session
+    from moasm import Asm
+    c = Chip(dut); await c.start(lat=12)
+    # 1. UART, both directions: the model gets the pin edges and what the transmitter found in its FIFO
+    with open(f'{os.path.dirname(__file__)}/../fw/uart.s') as f: prog = Asm(f.read(), defs=dict(BIT=26))
+    L = await c.load('uart', BIT=26)
+    await c.trace_setup(pins=0x0100, drive=0x0100, fifo=True, mark=True)
+    await c.go(L['uart']); await c.clk(100)
+    a, b = b'spun', b'cut!'
+    t = cocotb.start_soon(uart_recv(c, lambda: c.uo & 1, len(a), 26)); await c.send(0, a)
+    await uart_send(c, 0, b, 26); assert bytes(await t) == a
+    await c.clk(400); await c.poll(); assert bytes(c.q[0]) == b
+    s = Session(prog.words, c.trace, lat=12, pin_mask=0x0100, drive_mask=0x0100); s.run()
+    assert len([r for r in s.thread if 4 <= r[1] < 8]) == 4 and len(s.obs[0]) == 4 and len(s.drive) > 20
+    assert len(s.log) > 100, 'and now every instruction of that run is known'
+    # 2. the EEPROM: stores and loads go through the data memory, which the model must end up with too
+    await c.kill()
+    with open(f'{os.path.dirname(__file__)}/../fw/eeprom.s') as f: prog = Asm(f.read())
+    L = await c.load('eeprom'); await c.wr(2, [3]); m = I2CMaster(c, 30)
+    await c.mem_write(0, [0x00030002] * 64); mem = [2, 3] * 64 + [0] * 896
+    await c.trace_setup(pins=0x0003, drive=0x0003, fifo=True, mark=True, split=256)
+    await c.go(L['ee']); await c.clk(60)
+    await m.start(); assert await m.wr(0xA0) == 0; assert await m.wr(7) == 0; assert await m.wr(0x99) == 0; await m.stop()
+    await m.start(); assert await m.wr(0xA0) == 0; assert await m.wr(6) == 0
+    await m.start(); assert await m.wr(0xA1) == 0; assert [await m.rd(True), await m.rd(False)] == [2, 0x99]; await m.stop()
+    await c.clk(200); await c.poll()
+    s = Session(prog.words, c.trace, lat=12, od=3, mem=mem, pin_mask=3, drive_mask=3); g = s.run()
+    chip = [h for w in await c.mem_read(0, 64) for h in (w & 0xffff, w >> 16)]
+    assert g.mem[:128] == chip and chip[7] == 0x99, 'same memory in the model as in the chip'
+    assert len(s.drive) >= 8
+
+@cocotb.test()
+async def quad_spi_flash(dut):
+    """Four data lines at once: a fast read (6Bh) from a quad SPI flash model."""
+    c = Chip(dut); await c.start(lat=14); L = await c.load('qspi'); R = random.Random(4)
+    mem = [R.randrange(256) for _ in range(64)]; st = dict(p=(0, 1), n=0, cmd=0, addr=0)
+    def flash():
+        sck, cs, io0 = c.chip >> 4 & 1, c.chip >> 5 & 1, c.bus & 1; p, pcs = st['p']; st['p'] = (sck, cs)
+        if cs:
+            for k in range(4): c.drive(k, None)
+            st.update(n=0, cmd=0, addr=0); return
+        if sck and not p:
+            if st['n'] < 8: st['cmd'] = st['cmd'] << 1 | io0
+            elif st['n'] < 32: st['addr'] = st['addr'] << 1 | io0
+            st['n'] += 1
+        if p and not sck and st['n'] >= 40 and st['cmd'] == 0x6B:
+            k = st['n'] - 40; b = mem[(st['addr'] + k // 2) % 64]; nib = b & 15 if k & 1 else b >> 4
+            for i in range(4): c.drive(i, nib >> i & 1)
+    c.hooks = [flash]; await c.go(L['qspi']); await c.clk(60)
+    await c.send(0, [9, 0, 0, 5]); assert await c.recv(0, 9) == mem[5:14]
+    await c.clk(100); await c.send(0, [3, 0, 0, 0x3e]); assert await c.recv(0, 3) == [mem[62], mem[63], mem[0]]
+    assert (await c.flags()) & 0xE0 == 0
+
+class Tap:
+    """A JTAG TAP as IEEE 1149.1 describes it: 4-bit IR, IDCODE and BYPASS."""
+    NEXT = dict(TLR=('RTI', 'TLR'), RTI=('RTI', 'SDS'), SDS=('CDR', 'SIS'), CDR=('SDR', 'E1D'), SDR=('SDR', 'E1D'),
+                E1D=('PDR', 'UDR'), PDR=('PDR', 'E2D'), E2D=('SDR', 'UDR'), UDR=('RTI', 'SDS'), SIS=('CIR', 'TLR'),
+                CIR=('SIR', 'E1I'), SIR=('SIR', 'E1I'), E1I=('PIR', 'UIR'), PIR=('PIR', 'E2I'), E2I=('SIR', 'UIR'), UIR=('RTI', 'SDS'))
+    def __init__(s, idcode): s.id = idcode; s.st = 'TLR'; s.ir = 2; s.sh = 0; s.n = 1; s.tdo = 0
+    def rise(s, tms, tdi):
+        if s.st == 'CDR': s.sh, s.n = (s.id, 32) if s.ir == 2 else (0, 1)
+        elif s.st == 'SDR': s.sh = s.sh >> 1 | tdi << s.n - 1
+        elif s.st == 'CIR': s.sh, s.n = 1, 4
+        elif s.st == 'SIR': s.sh = s.sh >> 1 | tdi << 3
+        elif s.st == 'UIR': s.ir = s.sh
+        s.st = s.NEXT[s.st][tms]
+        if s.st == 'TLR': s.ir = 2
+    def fall(s):
+        if s.st in ('SDR', 'SIR'): s.tdo = s.sh & 1
+
+@cocotb.test()
+async def jtag_controller(dut):
+    """Read the IDCODE of a TAP model, then put it in BYPASS and pass a pattern through."""
+    c = Chip(dut); await c.start(lat=16); L = await c.load('jtag'); tap = Tap(0x4BA00477); p = [0]
+    def dev():
+        tck = c.chip & 1
+        if tck and not p[0]: tap.rise(c.chip >> 1 & 1, c.chip >> 2 & 1)
+        if p[0] and not tck: tap.fall()
+        p[0] = tck; c.drive(3, tap.tdo)
+    c.hooks = [dev]; await c.go(L['jtag']); await c.clk(60)
+    async def shift(n, tms, tdi=0):
+        await c.send(0, [n, tms, tdi]); return (await c.recv(0, 1))[0] >> 8 - n
+    await shift(5, 0x1f)                                    # reset
+    await shift(4, 0b0010)                                  # idle, select DR, capture, shift
+    v = 0
+    for k in range(4): v |= await shift(8, 0x80 if k == 3 else 0) << 8 * k
+    assert v == 0x4BA00477 and tap.st == 'E1D'
+    await shift(5, 0b00111)                                 # update, select DR, select IR, capture, shift
+    await shift(4, 0b1000, 0xf); assert tap.st == 'E1I'      # BYPASS
+    await shift(4, 0b0011)                                  # update IR, select DR, capture, shift
+    assert tap.ir == 0xf and tap.st == 'SDR'
+    assert await shift(8, 0, 0xA5) == (0xA5 << 1 & 0xff)     # the same bits, one clock late
+    assert (await c.flags()) & 0xE0 == 0
+
+@cocotb.test()
+async def ps2_host(dut):
+    """A PS/2 device model clocks bytes in and out; sending cuts off the receiver."""
+    c = Chip(dut); await c.start(od=3, lat=12); L = await c.load('ps2', HOLD=600); H = 40; got = []
+    async def clock(v=None):
+        if v is not None: c.drive(1, None if v else 0)
+        await c.clk(H); c.drive(0, 0); await c.clk(H); c.drive(0, None)
+    async def dev_send(b, bad=False):
+        par = 1 ^ bin(b).count('1') & 1 ^ bad
+        for v in [0] + [b >> i & 1 for i in range(8)] + [par, 1]: await clock(v)
+        await c.clk(3 * H)
+    async def dev_recv():
+        while c.pin(0): await c.clk()                       # the host holds the clock low ...
+        while not c.pin(0): await c.clk()                   # ... and lets go, with the data line low
+        assert c.pin(1) == 0; v = 0; await c.clk(H)
+        for i in range(10):                                 # eight data bits, parity, stop: taken while the clock is low
+            c.drive(0, 0); await c.clk(H); c.drive(0, None); await c.clk(H); v |= c.pin(1) << i
+        c.drive(1, 0); await clock(); c.drive(1, None); got.append(v)
+    await c.go(L['ps2']); await c.clk(60)
+    for b in (0xFA, 0x1C, 0x00): await dev_send(b)
+    assert await c.recv(0, 3) == [0xFA, 0x1C, 0x00]
+    await dev_send(0x55, bad=True); await c.clk(200); assert (await c.flags()) & 0x0f == 1
+    t = cocotb.start_soon(dev_recv()); await c.send(0, [0xED]); await t
+    assert got[0] & 0xff == 0xED and got[0] >> 8 & 1 == 1 ^ bin(0xED).count('1') & 1 and got[0] >> 9 == 1
+    await c.clk(3 * H); await dev_send(0xAB); assert await c.recv(0, 1) == [0xAB]        # and it listens again
+    assert (await c.flags()) & 0xE2 == 0

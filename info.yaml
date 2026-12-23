@@ -10,10 +10,12 @@ project:
   top_module:  "tt_um_moirai"   # TODO: add your GitHub username here, in src/project.v and in test/tb.v
   source_files:
     - "project.v"
+    - "moirai_sys.v"
     - "moirai_core.v"
+    - "moirai_tape.v"
+    - "moirai_ram.v"
     - "moirai_host.v"
     - "moirai_fifo.v"
-    - "moirai_imem.v"
     - "sram_bb.v"
 
 pinout:

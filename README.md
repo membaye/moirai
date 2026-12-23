@@ -38,35 +38,72 @@ So while a thread stays within the latency, when it was issued cannot be seen at
 | USB clock recovery | a digital PLL | every edge kills the sampler and starts a new one |
 | Unknown baud rate | measure, divide | four receivers with four beliefs; framing errors kill the wrong ones |
 
+## It remembers
+
+A second memory writes down what happens: pin edges, what the chip drove, and what the threads made of it, all on one clock. A record that a thread writes carries the thread's logical time, so a decoded byte is stamped with the edge it came from, not with the moment the program got round to reporting it.
+
+```
+53585  pins   uio=11111110 ui=10011111
+53616  pins   uio=11111111 ui=10011111      <- ninth clock, SDA high: nobody answered
+53616  ch1     0084                         <- the sniffer thread's reading of the address
+53616  freeze by thread 1 at pc 0x06a       <- and its decision to stop the trace
+```
+
+- **A trigger is a program.** The trace runs as a ring until a thread says `freeze`. The twelve-instruction sniffer in `fw/trig_nack.s` follows an I2C bus and stops the trace when an address goes unanswered. What led up to it is still there.
+- **A run on the chip can be replayed in the model.** Scheduling cannot be seen, so the program, the pins, the thread starts and the FIFO contents fix everything. The trace records those, and `tools/replay.py` reruns the session off line, checks that the model does exactly what the chip did, and then shows every instruction and register of it.
+- **Threads have memory.** The same SRAM is 2 KB of data for threads, which the host can read and write too. That is what turns an I2C target into an I2C EEPROM (`fw/eeprom.s`) and lets Ethernet take a full-size frame.
+
+More in [docs/TRACE.md](docs/TRACE.md).
+
+## One chip, these programs
+
+| Program | Words | |
+|---|---|---|
+| `uart.s` | 19 | full duplex |
+| `spi.s`, `spi_target.s` | 16, 13 | all four modes; a target that CS can cut off at any bit |
+| `i2c.s`, `i2c_target.s` | 61, 39 | clock stretching with a timeout; repeated START, abort in mid-byte |
+| `eeprom.s` | 51 | a 24C02-style EEPROM, contents in data memory |
+| `eth.s` | 88 | 10BASE-T: Manchester, preamble, FCS made and checked, 1518-byte frames |
+| `usb_ls.s` | 94 | low-speed USB packets: NRZI, bit stuffing, CRC16, clock recovery |
+| `qspi.s` | 32 | quad SPI flash read, four data lines |
+| `jtag.s` | 14 | JTAG controller: any TMS/TDI sequence, TDO back |
+| `ps2.s` | 41 | PS/2 host, both directions, parity checked |
+| `autobaud.s` | 34 | finds the baud rate by racing four receivers |
+| `trig_nack.s` | 12 | a trace trigger |
+
+Together they are 514 words, two more than the 512 the program memory holds, so all but any one of them are resident at once.
+
 ## Status
 
 Only sim & synth so far
 
 | Check | Result |
 |---|---|
-| Protocols at the chip's pins (`test/`) | UART full duplex, SPI controller modes 0-3, SPI target, I2C controller (stretching, NACK, hang) and target (repeated START, abort), 10BASE-T with preamble and FCS both ways, low-speed USB packets with NRZI, stuffing and CRC16 both ways, baud detection, three protocols at once, on-chip self-test |
-| Gate level | the first ten of those eleven pass on the synthesized netlist, zero delay |
-| Lockstep with the reference model | 48,000 random programs in the last run, 9.9 million cycles, no difference |
-| Planted bugs (`tools/mutate.py 40 7`) | 29 of 40 caught by lockstep. Of the 11 missed, 7 are in branch prediction and only change speed; 4 are gaps to close |
-| Area | tbd |
-| Timing | tbd |
+| Protocols at the chip's pins (`test/`) | 17 tests, all passing: the programs above against independent models, three protocols at once, on-chip self-test, trace trigger, record and replay |
+| Gate level | all 17 pass on the synthesized netlist, zero delay |
+| Lockstep with the reference model | 20,000 random programs in the last run: 214,756 instructions compared one by one, 4.9 million cycles of pins, 826,586 trace records, no difference |
+| Planted bugs (`tools/mutate.py`) | 28 of 40 caught by lockstep. Of the 12 missed, 5 cannot change behaviour, 2 touch only a status flag or what happens after a late flag, 5 are gaps to close |
+| Cells | 499,623 um2 mapped (slow corner library), 4,215 flip-flops, plus two 512x32 SRAMs |
+| Timing | +6.0 ns at 60 MHz, slow corner, before layout, so without wire delay |
 
-The reference model (`tools/golden.py`) is deliberately not a model of the pipeline. It is an ideal machine that runs every thread instantly. Agreement with it is the claim that scheduling is invisible.
+The reference model (`tools/golden.py`) is deliberately not a model of the pipeline. It is an ideal machine that runs every thread instantly. Agreement with it is the claim that scheduling is invisible. [docs/VERIFICATION.md](docs/VERIFICATION.md) has the method and what it found.
+
+**On area.** The two SRAMs take 13 % of the tile, and the cells fill about half of what is left: 49 % with this repo's synthesis script, an estimated 55 % with the flow's default mapping. With four routing layers that is near the limit. Another public entry's flow notes record detailed routing failing at 63-73 % cell density and closing at 57 %. So this round did not add logic. It moved storage out of flip-flops and into SRAM, which is how the chip gained a trace memory, data memory and wide I/O and ended up with slightly fewer cells than before.
 
 ## Known limits
 
 - A pin reacts to a pin in about latency + 4 cycles. The SPI target is tested at 1.9 MHz, the controller at 2.5 MHz.
-- 10BASE-T receive outruns the host port on frames longer than about 60 bytes. A frame buffer is planned.
 - USB is at packet level. There is no enumeration or handshake logic yet.
 - Threads that become ready at the same instant run in thread-number order.
+- The trace memory is 512 records. A fast bus is captured as a ring and read out afterwards.
 
 ## Run it
 
 ```
-sim/build.sh && python3 tools/lockstep.py 6000 any-seed     # needs verilator
+sh sim/build.sh && python3 tools/lockstep.py 6000 any-seed  # needs verilator
 cd test && pip install -r requirements.txt && make          # needs iverilog
 python3 tools/moasm.py fw/uart.s -l                         # listing and latency bound
-syn/synth.sh                                                # needs yosys, OpenSTA and the IHP PDK
+sh syn/synth.sh                                             # needs yosys, OpenSTA and the IHP PDK
 ```
 
-[Instruction set](docs/ISA.md) · [Host port](docs/info.md) · [Plan](PLAN.md)
+[Instruction set](docs/ISA.md) · [Trace and data memory](docs/TRACE.md) · [Verification](docs/VERIFICATION.md) · [Host port](docs/info.md) · [Plan](PLAN.md)

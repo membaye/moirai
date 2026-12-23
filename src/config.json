@@ -31,7 +31,12 @@
   "//": "https://tinytapeout.com/faq/#how-can-i-map-an-additional-external-clock-to-one-of-the-gpios",
   "CLOCK_PORT": "clk",
 
-  "//": "======== IHP SRAM macro (RM_IHPSG13_1P_512x32_c2_bm_bist) ========",
+  "//": "Map for area, not speed: the design has several ns in hand at 60 MHz before layout,",
+  "//": "and in this process it is routing room, not timing, that runs out first.",
+  "SYNTH_STRATEGY": "AREA 0",
+
+  "//": "======== Two IHP SRAM macros (RM_IHPSG13_1P_512x32_c2_bm_bist) ========",
+  "//": "imem = program memory, dmem = trace and data memory.",
 
   "//": "Insert the Project.ExtendPowerStripes step (librelane_plugin_sram_pdn.py) after the PDN generator.",
   "meta": {
@@ -40,12 +45,14 @@
   },
 
   "//": "Macro views straight from the PDK (sg13cmos5l_sram is a link to sg13g2_sram).",
-  "//": "The instance sits at the bottom left, flipped (FS) so that its pins (on its bottom edge) face up",
-  "//": "towards the logic. x = 3.36 puts the macro's power columns right under the PDN stripes (defined by FP_PDN_* below).",
+  "//": "Both sit flush left, one above the other, with their pin edges facing each other across a",
+  "//": "145 um channel (the placement Ken Pettit's PRISM entry uses for the same two macros).",
+  "//": "x = 3.36 puts the macros' power columns right under the PDN stripes (defined by FP_PDN_* below).",
   "MACROS": {
     "RM_IHPSG13_1P_512x32_c2_bm_bist": {
       "instances": {
-        "imem.sram": { "location": [3.36, 3.78], "orientation": "FS" }
+        "imem.sram": { "location": [3.36, 3.78], "orientation": "FS" },
+        "dmem.sram": { "location": [3.36, 340.2], "orientation": "N" }
       },
       "gds": ["pdk_dir::libs.ref/sg13cmos5l_sram/gds/RM_IHPSG13_1P_512x32_c2_bm_bist.gds"],
       "lef": ["pdk_dir::libs.ref/sg13cmos5l_sram/lef/RM_IHPSG13_1P_512x32_c2_bm_bist.lef"],
@@ -60,7 +67,9 @@
   "//": "The SRAM has two supply rails (VDD!, VDDARRAY!) and one ground rail (VSS!).",
   "PDN_MACRO_CONNECTIONS": [
     "imem.sram VPWR VGND VDD! VSS!",
-    "imem.sram VPWR VGND VDDARRAY! VSS!"
+    "imem.sram VPWR VGND VDDARRAY! VSS!",
+    "dmem.sram VPWR VGND VDD! VSS!",
+    "dmem.sram VPWR VGND VDDARRAY! VSS!"
   ],
 
   "//": "PDN: Skip connecting the SRAM by pdngen; it is powered by ExtendPowerStripes instead.",
