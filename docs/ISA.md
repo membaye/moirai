@@ -1,0 +1,56 @@
+# Instruction set
+
+32-bit instructions, 512 words. `tools/moasm.py` assembles; `src/moirai_core.v` and `tools/golden.py` are the two independent definitions.
+
+Every instruction has an **effect**, which happens at the thread's logical time `t`, and an **advance**, which moves `t`.
+
+| 31:28 | 27:25 | 24:18 | 17:0 |
+|---|---|---|---|
+| op | advance mode | advance argument | operands |
+
+## Advance
+
+| Syntax | Meaning |
+|---|---|
+| (none) | stay at the same instant |
+| `#n` | `t += n`, 0 to 127 |
+| `#rN` `#rN/2` `#rN/4` `#rN*1.5` | `t +=` register |
+| `@pos p` `@neg p` `@any p` | `t` = time of the next edge strictly after `t` |
+| `@hi p` `@lo p` | `t` = first time at or after `t` with that level |
+| `end` | thread finishes |
+| `join` | wait until every descendant has finished |
+
+## Instructions
+
+| | |
+|---|---|
+| `pin a=v, b=v` | drive one or two pins: `0`, `1`, `z` |
+| `out p, r, flags` | shift a bit out of `r` to `p` |
+| `in p, r, flags` | shift a bit from `p` into `r`; flag T = the bit |
+| `outc p, flags` / `inc p, flags` | send the next CRC bit / compare it (T is set on mismatch) |
+| `outs p, flags` | send the complement of the last bit (a stuff bit) |
+| `spin label [, frame]` | fork a thread at the same instant |
+| `cut [label]` | kill all my descendants |
+| `usurp [label]` | kill my parent and its other descendants, and take its place |
+| `pop r, ch [, try]` / `push r, ch [, hi]` | host FIFOs; `pop` waits unless `try` |
+| `setn n` | loop counter for `loop0`, `loop1`, `loop3` (repeat from 0, 1 or 3 instructions back) |
+| `ldi r, imm16` | load; cannot advance time |
+| `mov add sub and or xor shl shr since swap crchi crclo` | ALU; `since r, x` gives `t - x` |
+| `teq tlt tbit par` | set T: equal, less than, bit test, parity of AND |
+| `jmp jz jnz jb0 jneg djnz jhi jlo jt jnt jrun jnrun jempty jlast call jr` | branches; `jrun 6h` = the last six bits were all ones |
+| `crc0 crc1 polyh polyl line pinx frame sett sig` | state and status |
+
+Bit flags: `msb` (else LSB first), `inv`, `hold` (do not shift), `pair` (also drive the complement on pin^1; for `in`, T = both lines equal), `nrzi`, `crc`, `run` (feed the run-length monitor).
+
+## State
+
+- 16 threads: pc, time, loop counter, T, frame, ancestry.
+- 4 frames, each with registers `r0`-`r7`, CRC, polynomial, run monitor, line level and a pin remap (`pinx`, XORed onto pin numbers). `g0`-`g7` are frame 0's registers. FIFO channel numbers are XORed with the frame, so the same program can run in several frames.
+- CRC polynomials are left-aligned; the lowest set bit marks the width.
+- Pins 0-7 `uio`, 8-15 `ui` when read and `uo` when driven, 16-19 and 20-23 the two ends of four internal wires (wired-AND).
+
+## Order and latency
+
+Ready threads run in order of (time, thread number), each until it moves time. Output reaches the pin `LAT` cycles after its logical time (host register 1, maximum 16). An instruction runs at lag 3 or more. If the lag reaches `LAT`, the late flag is set and the edge goes out as soon as possible.
+
+`moasm.py -l` prints the smallest `LAT` for a program running alone. It assumes the thread starts each instant on time; with several busy threads, allow for the sum of what can coincide, and check the late flag.

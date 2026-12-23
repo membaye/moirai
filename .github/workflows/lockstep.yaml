@@ -1,0 +1,9 @@
+name: lockstep
+on: [push, workflow_dispatch]
+jobs:
+  lockstep:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y verilator
+      - run: sim/build.sh && python3 tools/lockstep.py 20000 ${{ github.run_id }}
