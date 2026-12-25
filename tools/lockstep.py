@@ -14,6 +14,7 @@ happened.  Some do both at once, in two halves of the memory.
 import random, struct, subprocess, sys, collections, os
 sys.path.insert(0, os.path.dirname(__file__))
 from golden import Golden, Livelock
+NT = int(os.environ.get('MOIRAI_NT', 16))      # threads in the build under test: MOIRAI_NT=12 sh sim/build.sh
 from tape import decode
 SIM = os.path.join(os.path.dirname(__file__), '../sim/obj/sys_tb')
 END = 0xF << 28 | 7 << 25
@@ -51,7 +52,10 @@ def compare(sim, c, stats=None):
     """Returns (error text or None, model, cycles compared)."""
     r = sim.run(c); cyc = len(c.pins); t0 = c.t0; st = stats if stats is not None else collections.Counter()
     end = r['over'] - c.lat - 2 if r['over'] >= 0 else cyc - 24
-    g = Golden(c.prog, c.lat, c.od, tx=c.tx, det=c.det, mark=c.mark, mem=c.mem, init=c.init)
+    g = Golden(c.prog, c.lat, c.od, nt=NT, tx=c.tx, det=c.det, mark=c.mark, mem=c.mem, init=c.init)
+    # With a trace ring in the upper half of the memory, a thread that reads or writes there meets records
+    # whose arrival depends on the physical cycle, which the model does not have.  Compare up to that instant.
+    if c.both: g.ring_lo = 512
     xlog = []; step = g.step
     def logged(k, T):
         # what the simulation logs before each instruction: who runs, where, and a hash of all state
@@ -68,10 +72,11 @@ def compare(sim, c, stats=None):
     ext = lambda T: c.pins[T - t0 - 1] if T > t0 else 0
     po = {-1: (0, 0)}; wv = {}
     for T, o, oe, vv in g.run_until(t0, t0 + max(end, 0), ext, sp):
+        if g.ring_T is not None and T >= g.ring_T: break
         if r['out'][T - t0] != (oe << 16 | o):
             return f"pins differ at cycle {T - t0}: chip {r['out'][T - t0]:08x} model {oe << 16 | o:08x}", g, end
         po[T - t0] = (o & oe) >> 8 & 0x3f, oe & 0xff; wv[T - t0] = vv
-    lim = t0 + end
+    lim = t0 + end if g.ring_T is None else min(t0 + end, g.ring_T)
     for x, t in r['ev']:
         if x >> 28 == 10: return f'cycle {t}: an instruction ran ahead of its logical time', g, end
         if x >> 28 == 11: return f"cycle {t}: " + {0: "an instruction was retried 200 times", 1: "the host's copy of a memory word is stale", 2: "the thread cache holds a stale word", 3: "the host's word was not fetched in 100 cycles"}[x & 3], g, end
@@ -99,8 +104,9 @@ def compare(sim, c, stats=None):
     if r['over'] < 0 and late: return f'late flag at cycle {late[0]} without a late instruction', g, end
     st['records'] += len(b)
 
-    if c.both and (g.mp_max >= 512 or any(x >> 28 == 7 and (x >> 16 & 1023) >= 512 for x, t in r['ev'])):
-        st['ran into the ring'] += 1; return None, g, end      # the program stored into the ring: nothing more to say
+    if c.both and (g.ring_T is not None or g.mp_max >= 512 or any(x >> 28 == 7 and (x >> 16 & 1023) >= 512 for x, t in r['ev'])):
+        st['ran into the ring'] += 1                           # the program read or stored in the ring: nothing more to say
+        return None, g, (end if g.ring_T is None else max(0, min(end, g.ring_T - t0)))
     if c.mem_mode or c.both:
         # the stores a thread made, in order, and then the memory they should leave behind
         puts = [(t0 + t, x >> 16 & 1023, x & 0xffff) for x, t in r['ev'] if x >> 28 == 7]

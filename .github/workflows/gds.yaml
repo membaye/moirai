@@ -18,6 +18,22 @@ jobs:
         with:
           pdk: ihp-sg13cmos5l # or ihp-sg13g2
 
+      # What the layout did, stage by stage, also when it failed or was cancelled.
+      # Neither step can fail the job.
+      - name: Layout report
+        if: always()
+        continue-on-error: true
+        run: python3 flow/report.py runs/wokwi --label gds --out flow_report | tee -a "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Keep the layout reports
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: flow-report
+          path: flow_report
+          retention-days: 30
+
   precheck:
     needs: gds
     runs-on: ubuntu-26.04

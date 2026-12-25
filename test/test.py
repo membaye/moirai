@@ -23,8 +23,8 @@ async def host_port(dut):
     c = Chip(dut); await c.start()
     assert (await c.rd(0))[0] == 0x4E
     assert await c.flags() == 0
-    assert (await c.rd(0x1c)) == [16]
-    await c.send(2, [1, 2, 3]); assert (await c.rd(0x1e)) == [13]
+    depth = (await c.rd(0x1c))[0]; assert depth in (8, 16)        # 16 unless built with MOIRAI_FIFO_AW=3
+    await c.send(2, [1, 2, 3]); assert (await c.rd(0x1e)) == [depth - 3]
 
 @cocotb.test()
 async def uart_full_duplex(dut):

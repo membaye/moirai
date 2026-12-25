@@ -5,6 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 `default_nettype none
+// Build-time size, so a layout run can trade threads for area: -DMOIRAI_NT=12
+`ifndef MOIRAI_NT
+`define MOIRAI_NT 16
+`endif
 module moirai_sys (
     input  wire        clk,
     input  wire        rst_n,
@@ -70,7 +74,14 @@ module moirai_sys (
   wire [9:0]  dm_addr, dm_pf_addr;
   wire        rec_v, rec_free, tape_arm, dm_hit, dm_pf, dm_put, dm_put_free;
 
-  moirai_core #(.MW(10)) core (
+  wire [`MOIRAI_NT-1:0] act;
+  genvar gi;
+  generate for (gi = 0; gi < 16; gi = gi + 1) begin : ga
+    if (gi < `MOIRAI_NT) begin : on  assign active[gi] = act[gi]; end
+    else                 begin : off assign active[gi] = 1'b0;    end
+  end endgenerate
+
+  moirai_core #(.MW(10), .NT(`MOIRAI_NT)) core (
       .clk(clk), .rst_n(rst_n), .pin_i(pin_i), .pin_o(pin_o), .pin_oe(pin_oe), .wires(wires),
       .cfg_od(cfg_od), .cfg_lat(cfg_lat),
       .imem_en(imem_en), .imem_addr(imem_addr), .imem_q(imem_q),
@@ -81,7 +92,7 @@ module moirai_sys (
       .cfg_det(cfg_det), .cfg_mark(cfg_mark), .tape_arm(tape_arm),
       .dm_addr(dm_addr), .dm_hit(dm_hit), .dm_q(dm_q), .dm_pf(dm_pf), .dm_pf_addr(dm_pf_addr),
       .dm_put(dm_put), .dm_d(dm_d), .dm_put_free(dm_put_free),
-      .ev_late(ev_late), .ev_spin(ev_spin), .sig(sig), .active(active),
+      .ev_late(ev_late), .ev_spin(ev_spin), .sig(sig), .active(act),
       .max_lag(max_lag), .clr_stat(clr_stat), .now(now));
 
   // What the chip drives: two internal wires, uo[5:0], and the uio enables.

@@ -24,8 +24,8 @@
 `default_nettype none
 
 module moirai_core #(
-    parameter NT  = 16,   // threads
-    parameter TW  = 4,    // log2(NT)
+    parameter NT  = 16,   // threads, 9 to 16 with TW = 4
+    parameter TW  = 4,    // bits in a thread id
     parameter HD  = 17,   // input history: 16 samples and one to see an edge
     parameter FD  = 16,   // output schedule depth (power of two)
     parameter FW  = 4,    // log2(FD)
@@ -414,13 +414,21 @@ module moirai_core #(
     for (k = 0; k < NT; k = k + 1)
       rdy[k] = (st[k] == S_READY) & ~(xv & xth == k[TW-1:0]) & ~(dv & dth == k[TW-1:0]);
   end
+  // The tree is a heap: node g has children 2g and 2g+1 and a tie goes left.
+  // When NT is not a power of two the deepest leaves are the leftmost ones, so
+  // thread ids are dealt to the leaves in that order to keep "lowest id first".
+  function integer pow2ceil(input integer n);
+    begin pow2ceil = 1; while (pow2ceil < n) pow2ceil = pow2ceil << 1; end
+  endfunction
+  localparam integer LP = pow2ceil(NT);
   wire [5:0] key [0:2*NT-1];
   wire [TW-1:0] kid [0:2*NT-1];
   generate
     for (g = 0; g < NT; g = g + 1) begin : gl
-      wire [4:0] age = now[4:0] - tm[g][4:0];
-      assign key[NT+g] = rdy[g] ? {1'b1, age} : 6'd0;
-      assign kid[NT+g] = g[TW-1:0];
+      localparam integer ID = (g + 2*NT - LP) % NT;
+      wire [4:0] age = now[4:0] - tm[ID][4:0];
+      assign key[NT+g] = rdy[ID] ? {1'b1, age} : 6'd0;
+      assign kid[NT+g] = ID[TW-1:0];
     end
     for (g = 1; g < NT; g = g + 1) begin : gt
       wire r = key[2*g+1] > key[2*g];

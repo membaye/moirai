@@ -31,6 +31,7 @@ class Golden:
         s.mem = list(mem) if mem else [0] * 1024; s.mp = [0] * 4      # data memory, 16-bit halves
         s.obs = [list(x) for x in obs] if obs is not None else None
         s.tapectl = 0; s.puts = []; s.mp_max = 0
+        s.ring_lo = None; s.ring_T = None       # first instant a thread touched memory at or above ring_lo
         if init: s.r = [x & M for x in init[:32]]; s.crc = list(init[32:36]); s.poly = list(init[36:40])
         s.cov = __import__('collections').Counter(); s.steps = 0
     def reg(s, f, i): return i & 7 if i & 8 else f * 8 + (i & 7)
@@ -224,6 +225,7 @@ class Golden:
                 if not hold and not z and wd != 16: s.r[ri] = (v << wd if msb else v >> wd) & M
         elif op == 15:
             fn = lo >> 14; ri = s.reg(f, lo >> 10 & 15)
+            if fn in (3, 4) and s.ring_lo is not None and s.mp[f] >= s.ring_lo and s.ring_T is None: s.ring_T = T
             if fn == 1:
                 s.sigs.append((T, lo & 15))
                 if s.mark: s.recs.append((T, 3, (lo & 15) << 9 | h.pc))

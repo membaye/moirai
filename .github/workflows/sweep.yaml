@@ -1,0 +1,87 @@
+name: sweep
+run-name: sweep ${{ inputs.variants }}
+
+# Lays the chip out several ways at once, to find out what routes before
+# changing src/config.json.  Start it by hand: Actions -> sweep -> Run workflow.
+# Each job runs the same commands as the Tiny Tapeout gds action, after applying
+# one entry of flow/variants.json, and writes a summary whether or not it
+# finishes.  The gds workflow stays the only one that makes the real submission.
+
+on:
+  workflow_dispatch:
+    inputs:
+      variants:
+        description: "entries of flow/variants.json, separated by spaces, or: all"
+        default: "all"
+      minutes:
+        description: "give up on a layout after this many minutes (the job limit is 360)"
+        default: "320"
+
+jobs:
+  plan:
+    runs-on: ubuntu-26.04
+    outputs:
+      names: ${{ steps.names.outputs.names }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: names
+        env:
+          VARIANTS: ${{ inputs.variants }}
+        run: echo "names=$(python3 flow/variant.py --matrix "$VARIANTS")" >> "$GITHUB_OUTPUT"
+
+  layout:
+    needs: plan
+    runs-on: ubuntu-26.04
+    timeout-minutes: 355
+    name: ${{ matrix.variant }}
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: ${{ fromJSON(needs.plan.outputs.names) }}
+    env:
+      PDK: ihp-sg13cmos5l
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      # The next five steps are what TinyTapeout/tt-gds-action@ttihp27a does, in its order.
+      # If the gds workflow's log shows a different LibreLane version, change it here too.
+      - uses: actions/checkout@v7
+        with:
+          repository: TinyTapeout/tt-support-tools
+          ref: main
+          path: tt
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: pip install -r tt/requirements.txt
+
+      - name: Apply the variant
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: python3 flow/variant.py "$VARIANT"
+
+      - run: ./tt/tt_tool.py --create-user-config --pdk "$PDK"
+      - run: pip install librelane==3.1.0
+
+      - name: Layout
+        timeout-minutes: ${{ fromJSON(inputs.minutes) }}
+        run: sh flow/harden.sh
+
+      - name: Report
+        if: always()
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          docker kill $(docker ps -q) 2>/dev/null || true
+          python3 flow/report.py runs/wokwi --label "$VARIANT" --out flow_report | tee -a "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Keep the reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: sweep-${{ matrix.variant }}
+          path: flow_report
+          retention-days: 30

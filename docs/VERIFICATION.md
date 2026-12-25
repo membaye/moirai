@@ -22,6 +22,8 @@ Cases start from random register, CRC and polynomial contents, and with the cloc
 
 A failure prints its seed; `python3 tools/lockstep.py 1 seed` reruns it.
 
+The thread count is a build option (it may have to come down for the layout to route), and the model takes the same number: `MOIRAI_NT=12 sh sim/build.sh`, then `MOIRAI_NT=12 python3 tools/lockstep.py 20000`. With fewer than 16 threads the tree that picks the next thread is no longer balanced, and a tree that simply numbers its leaves left to right breaks the order rule: such a build fails within the first dozen random programs, with thread 4 run ahead of thread 0 at the same instant. The leaves are dealt so that the rule holds for any count, and both 16 and 12 pass 20,000 programs.
+
 This found real bugs in this round of work, each of which no directed test would have looked for:
 
 | Found by | Bug |
@@ -29,6 +31,8 @@ This found real bugs in this round of work, each of which no directed test would
 | ring comparison, clock near 2^16 | a drive record stamped three cycles ahead got the previous epoch when it should have got the next |
 | record order | after a retried instruction, a different thread's instruction at the same pc was accepted as the retry's refetch, and two threads swapped places |
 | earlier rounds | a join that missed a child forked by the same instruction; an overrun noticed a cycle late by the test itself |
+
+It has also raised one false alarm, found on 23 December with a seed no earlier run had used. When the trace ring shares the memory with thread data, a random program can point its memory pointer into the ring and read a record there. Which record it finds depends on the physical cycle the trace wrote it in, and the model has no physical cycles, so the two disagreed about a register. That is a limit of the design (docs/TRACE.md: thread data belongs below the ring), not a fault in the chip, but the comparison treated it as one. It now stops at the first instant a thread touches the ring. By a rough count this would have failed the CI job, which draws a new seed on every push, about one run in three.
 
 ## 2. Does lockstep notice bugs? Plant some
 
@@ -87,6 +91,7 @@ The protocol tests run unchanged on the synthesized netlist with IHP's cell mode
 
 ## What is not verified
 
+- No layout has completed, so nothing here is on the routed netlist, and there is no timing with real wires (docs/LAYOUT.md).
 - Nothing has run on an FPGA or against real parts.
 - There are no formal proofs yet. The small blocks (FIFO, trace pointers) are the candidates.
 - Several threads busy at the same instant can exceed the latency. The chip reports it (late flag, largest-lag register), but nothing predicts it ahead of time for a mix of programs.

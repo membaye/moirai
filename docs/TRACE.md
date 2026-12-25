@@ -67,5 +67,6 @@ A one-word cache sits between threads and the SRAM. A load that hits it costs no
 ## Limits
 
 - 512 words in all. A ring of 512 records holds about 20 I2C bytes with every edge, more if only one line is recorded.
+- A thread can point its memory pointer into the ring. What it reads there while the trace is recording depends on the physical cycle each record was written in, so it is not repeatable the way everything else a thread sees is. Keep thread data below the ring's first word, or freeze the trace before reading it from a thread.
 - One record can be written per cycle. An edge that arrives while the previous one from the same source is still waiting replaces it and sets the `edge lost` flag. This takes edges on consecutive cycles together with other traffic.
 - The host port reads about 0.2 million records a second with a 7.5 MHz SCK, so a fast bus is captured in trace mode and read out afterwards.

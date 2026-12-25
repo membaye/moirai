@@ -81,14 +81,15 @@ Only sim & synth so far
 |---|---|
 | Protocols at the chip's pins (`test/`) | 17 tests, all passing: the programs above against independent models, three protocols at once, on-chip self-test, trace trigger, record and replay |
 | Gate level | all 17 pass on the synthesized netlist, zero delay |
-| Lockstep with the reference model | 20,000 random programs in the last run: 214,756 instructions compared one by one, 4.9 million cycles of pins, 826,586 trace records, no difference |
+| Lockstep with the reference model | 80,000 random programs in the last run, four seeds: 861,833 instructions compared one by one, 19.7 million cycles of pins, 3.4 million trace records, no difference. 20,000 more on a 12-thread build |
 | Planted bugs (`tools/mutate.py`) | 28 of 40 caught by lockstep. Of the 12 missed, 5 cannot change behaviour, 2 touch only a status flag or what happens after a late flag, 5 are gaps to close |
-| Cells | 499,623 um2 mapped (slow corner library), 4,215 flip-flops, plus two 512x32 SRAMs |
-| Timing | +6.0 ns at 60 MHz, slow corner, before layout, so without wire delay |
+| Cells | 4,217 flip-flops and two 512x32 SRAMs. 453,330 um2 as the layout flow mapped it for area in its first run; 499,338 um2 mapped for speed by `syn/synth.sh` |
+| Timing before layout | +6.1 ns at 60 MHz, slow corner, mapped for speed, no wires |
+| Layout | No GDS yet. The first full run got through placement, clock tree and global routing and was stopped in detailed routing. After the clock tree it met 60 MHz at the typical corner with 0.02 ns to spare. [docs/LAYOUT.md](docs/LAYOUT.md) has the measurements and what was changed because of them |
 
 The reference model (`tools/golden.py`) is deliberately not a model of the pipeline. It is an ideal machine that runs every thread instantly. Agreement with it is the claim that scheduling is invisible. [docs/VERIFICATION.md](docs/VERIFICATION.md) has the method and what it found.
 
-**On area.** The two SRAMs take 13 % of the tile, and the cells fill about half of what is left: 49 % with this repo's synthesis script, an estimated 55 % with the flow's default mapping. With four routing layers that is near the limit. Another public entry's flow notes record detailed routing failing at 63-73 % cell density and closing at 57 %. So this round did not add logic. It moved storage out of flip-flops and into SRAM, which is how the chip gained a trace memory, data memory and wide I/O and ended up with slightly fewer cells than before.
+**On area.** The two SRAMs take 13 % of the tile. In the first layout run the cells filled 44 % of what is left after synthesis and 57 % once the flow had added its buffers. More than half of that growth was hold buffers, which a setting should now remove. Signals have three routing layers and only one of them runs horizontally, and that layer is what runs out. So the second round did not add logic. It moved storage out of flip-flops and into SRAM, which is how the chip gained a trace memory, data memory and wide I/O and ended up with slightly fewer cells than before. If the full design does not route, the thread count is a build option: 12 threads are 10 % smaller and pass every test.
 
 ## Known limits
 

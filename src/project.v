@@ -3,6 +3,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 `default_nettype none
+// Depth of the four host-to-thread FIFOs is 2**MOIRAI_FIFO_AW bytes.
+`ifndef MOIRAI_FIFO_AW
+`define MOIRAI_FIFO_AW 4
+`endif
 module tt_um_moirai (
     input  wire [7:0] ui_in,
     output wire [7:0] uo_out,
@@ -13,10 +17,18 @@ module tt_um_moirai (
     input  wire       clk,
     input  wire       rst_n
 );
-  reg [15:0] s1, s2;
+  // Reset takes hold at once and lets go on a clock edge, so every flop leaves
+  // reset in the same cycle whatever the pad does.
+  reg [1:0] rsync;
   always @(posedge clk or negedge rst_n)
-    if (!rst_n) begin s1 <= 16'h8000; s2 <= 16'h8000; end
-    else        begin s1 <= {ui_in, uio_in}; s2 <= s1; end
+    if (!rst_n) rsync <= 2'b00;
+    else        rsync <= {rsync[0], 1'b1};
+  wire rst = rsync[1];                      // active low, like rst_n
+
+  reg [15:0] s1, s2;
+  always @(posedge clk or negedge rst)
+    if (!rst) begin s1 <= 16'h8000; s2 <= 16'h8000; end
+    else      begin s1 <= {ui_in, uio_in}; s2 <= s1; end
 
   wire [15:0] pin_o, pin_oe, active, cfg_maska, cfg_maskb;
   wire        imem_en, dmem_en, dmem_we, spawn_req, spawn_ack, kill_all, clr_flags, mw_req;
@@ -32,7 +44,7 @@ module tt_um_moirai (
   wire        frozen, trig, ovf, dropped;
 
   moirai_sys sys (
-      .clk(clk), .rst_n(rst_n), .pin_i(s2), .pin_o(pin_o), .pin_oe(pin_oe),
+      .clk(clk), .rst_n(rst), .pin_i(s2), .pin_o(pin_o), .pin_oe(pin_oe),
       .cfg_od({8'd0, cfg_od}), .cfg_lat(cfg_lat),
       .spawn_req(spawn_req), .spawn_pc(spawn_pc), .spawn_frame(spawn_frame), .spawn_ack(spawn_ack),
       .kill_all(kill_all), .clr_stat(clr_flags),
@@ -59,20 +71,23 @@ module tt_um_moirai (
                    .addr(dmem_addr), .din(dmem_d), .bm(dmem_bm), .q(dmem_q));
 
   // Host-to-thread FIFOs.  The other direction goes through the trace memory.
+  wire [`MOIRAI_FIFO_AW:0] lvl [0:3];
   genvar g;
   generate for (g = 0; g < 4; g = g + 1) begin : ch
-    moirai_fifo #(.AW(4)) tx (.clk(clk), .rst_n(rst_n), .clr(kill_all), .push(tx_push[g]), .din(tx_din),
-        .pop(tx_pop[g]), .dout(tx_data[8*g +: 8]), .ne(tx_ne[g]), .full(tx_full[g]), .level(tx_level[5*g +: 5]));
+    moirai_fifo #(.AW(`MOIRAI_FIFO_AW)) tx (.clk(clk), .rst_n(rst), .clr(kill_all), .push(tx_push[g]), .din(tx_din),
+        .pop(tx_pop[g]), .dout(tx_data[8*g +: 8]), .ne(tx_ne[g]), .full(tx_full[g]), .level(lvl[g]));
+    if (`MOIRAI_FIFO_AW == 4) begin : l16 assign tx_level[5*g +: 5] = lvl[g]; end
+    else begin : lsm assign tx_level[5*g +: 5] = {{(4-`MOIRAI_FIFO_AW){1'b0}}, lvl[g]}; end
   end endgenerate
 
   reg [5:0] sticky;
-  always @(posedge clk or negedge rst_n)
-    if (!rst_n)         sticky <= 6'd0;
+  always @(posedge clk or negedge rst)
+    if (!rst)           sticky <= 6'd0;
     else if (clr_flags) sticky <= 6'd0;
     else                sticky <= sticky | {ev_late, ev_spin, sig};
 
-  moirai_host host (
-      .clk(clk), .rst_n(rst_n), .sck(s2[13]), .csn(s2[15]), .mosi(s2[14]), .miso(miso),
+  moirai_host #(.FIFO_AW(`MOIRAI_FIFO_AW)) host (
+      .clk(clk), .rst_n(rst), .sck(s2[13]), .csn(s2[15]), .mosi(s2[14]), .miso(miso),
       .kill_all(kill_all), .clr_flags(clr_flags), .cfg_lat(cfg_lat), .cfg_od(cfg_od),
       .spawn_req(spawn_req), .spawn_pc(spawn_pc), .spawn_frame(spawn_frame), .spawn_ack(spawn_ack),
       .mw_req(mw_req), .mw_addr(mw_addr), .mw_data(mw_data), .mw_ack(mw_go),

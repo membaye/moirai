@@ -23,7 +23,7 @@
  *         1C+c FIFO c bytes free
  */
 `default_nettype none
-module moirai_host (
+module moirai_host #(parameter FIFO_AW = 4) (
     input  wire        clk, rst_n,
     input  wire        sck, csn, mosi,          // already synchronised
     output wire        miso,
@@ -92,7 +92,7 @@ module moirai_host (
         2'd2:    rd = h_q[15:8];
         default: rd = h_q[7:0];
       endcase
-      7'h1C, 7'h1D, 7'h1E, 7'h1F: rd = 8'd16 - {3'd0, tx_level[5*a[1:0] +: 5]};
+      7'h1C, 7'h1D, 7'h1E, 7'h1F: rd = (8'd1 << FIFO_AW) - {3'd0, tx_level[5*a[1:0] +: 5]};
       default: rd = 8'h00;
     endcase
   end

@@ -13,7 +13,9 @@
 
   "//": "PL_TARGET_DENSITY_PCT - You can increase this if Global Placement fails with error GPL-0302.",
   "//": "Users have reported that values up to 80 worked well for them.",
-  "PL_TARGET_DENSITY_PCT": 60,
+  "//": "56: after buffering the cells fill about half of the area outside the memories, so this",
+  "//": "spreads them over nearly all of it instead of packing them at 60 % in one part.",
+  "PL_TARGET_DENSITY_PCT": 56,
 
   "//": "CLOCK_PERIOD - Increase this in case you are getting setup time violations.",
   "//": "The value is in nanoseconds, so 16.6ns == 60MHz.",
@@ -31,9 +33,25 @@
   "//": "https://tinytapeout.com/faq/#how-can-i-map-an-additional-external-clock-to-one-of-the-gpios",
   "CLOCK_PORT": "clk",
 
-  "//": "Map for area, not speed: the design has several ns in hand at 60 MHz before layout,",
+  "//": "Map for area, not speed: the logic is shallow (about 5 ns of gates at the typical corner)",
   "//": "and in this process it is routing room, not timing, that runs out first.",
   "SYNTH_STRATEGY": "AREA 0",
+
+  "//": "======== Routing room (see docs/LAYOUT.md for the measurements behind each line) ========",
+  "//": "Clock uncertainty 0.25 -> 0.1 ns. With 0.25 the hold check asks for 0.35 ns on every path, which",
+  "//": "is more than a flop and a mux take: 4,062 of 4,215 flops got a delay cell (75,000 um2).",
+  "//": "At 0.1 the same check still keeps 0.2 ns in hand and about 120 endpoints need one.",
+  "CLOCK_UNCERTAINTY_CONSTRAINT": 0.1,
+  "//": "Let the global router plan with 90 % of the tracks instead of 70 %, and try longer.",
+  "//": "With 70 % it ran out of Metal3 (the only horizontal layer) and handed the detailed router",
+  "//": "13,690 overflows, which that router cannot undo.",
+  "GRT_ADJUSTMENT": 0.1,
+  "GRT_OVERFLOW_ITERS": 100,
+  "//": "Write the detailed router's violation list after every pass, so a run can be judged early.",
+  "DRT_SAVE_DRC_REPORT_ITERS": 1,
+  "//": "The IR-drop report trips over the SRAM power-grid connectivity warning (PSM-0069) and would",
+  "//": "stop the flow after routing. It is a report, not a check; power connectivity is checked by LVS.",
+  "RUN_IRDROP_REPORT": false,
 
   "//": "======== Two IHP SRAM macros (RM_IHPSG13_1P_512x32_c2_bm_bist) ========",
   "//": "imem = program memory, dmem = trace and data memory.",

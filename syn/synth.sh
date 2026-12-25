@@ -26,7 +26,9 @@ create_clock -name clk -period $NS [get_ports clk]
 set_clock_uncertainty 0.25 clk
 set_input_delay 4 -clock clk [all_inputs]
 set_output_delay 4 -clock clk [all_outputs]
+# the reset tree is built during layout; before that it is one net with 4,215 loads
 set_false_path -from [get_ports rst_n]
+set_false_path -to [get_pins */RESET_B]
 report_checks -path_delay max -fields {fanout slew} -digits 2 -group_path_count ${N:-1}
 report_worst_slack -max
 report_tns
