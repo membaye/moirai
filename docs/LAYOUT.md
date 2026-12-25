@@ -2,7 +2,82 @@
 
 Nothing here is a result on silicon, and no run has produced a GDS yet. This
 page records what each layout run measured, what was changed because of it, and
-how to run the next experiment.
+how to run the next experiment. The newest run is first.
+
+## The run of 25 December (out of time, 9 violations from done)
+
+With the settings chosen after the first run (below), the gds job routed the
+chip down to nine violations and then repeated that number for thirty passes,
+until GitHub's six-hour limit stopped it.
+
+| | first run | this run |
+|---|---|---|
+| hold buffers | 4,582 | 2,469 |
+| cells after buffering, um2 | 589,286 | 555,399 |
+| of the area outside the memories | 57 % | 54 % |
+| global-routing overflow | 13,690 | 26 |
+| Metal3 tracks in use | 56 % | 56 % |
+| wire | 4.20 m | 3.33 m |
+| setup slack, typical corner, after global routing | not reported | +5.4 ns |
+| hold slack, typical corner | | +0.17 ns |
+
+The detailed router's violation count, pass by pass:
+
+    57,711  40,622  38,522  4,872  1,532  621  376  250  216  134  90  45  28  28
+    10  10  10  10  10  9  9  9  ... (9 until the end, pass 49)
+
+The nine were all on Metal2: seven spacing violations and two shorts. The log
+does not say where; the `flow-report` artifact of that run does (the router's
+own report files are in it), and from now on the job's summary and log list
+every remaining violation with its coordinates and nets.
+
+Three things were learned.
+
+1. **The design routes.** Half an hour per pass at the start, ten left after
+   two and a half hours and nine after three. What is left is local, not
+   congestion.
+2. **Metal2 is open across the memories.** The SRAM abstract blocks Metal1 and
+   Metal3 over the whole macro but, apart from the pin row, leaves Metal2 free
+   over the array: at mid-height 0.1 % of its width is blocked. So both routers
+   may send a signal straight across a memory on Metal2, most naturally between
+   the pin pocket above the upper memory and the gap below it. Such a wire
+   cannot change track on the way, because Metal3 is blocked there, and it has
+   to leave through the macro's own pin row: 188 pins 0.26 um square, some
+   0.51 um apart on a 0.48 um track grid, with their stubs running 8.7 um into
+   the macro. Nine stubborn Metal2 violations is what that would look like.
+   This is the most likely place, not a confirmed one.
+3. **The flow repairs timing at all three corners, and fails a build for a
+   setup miss at any of them.** Both are settings of LibreLane 3.1 for this
+   PDK; the previous version checked the typical corner only. The first matters
+   for reading the numbers: the repair step's "worst slack" is the slow
+   corner's, and the hold buffers are set by the fast corner. With an ideal
+   clock, 120 endpoints are short of the 0.2 ns hold target at the typical
+   corner (the memories' inputs) but 1,615 at the fast corner, where a flop
+   and a mux take a third less time. With real clock skew that became 2,341.
+   So the earlier prediction of "about 120" was for the wrong corner.
+
+What changed because of it, all in `src/config.json`:
+
+| setting | is | why |
+|---|---|---|
+| `ROUTING_OBSTRUCTIONS` | Metal2 over both memories, to 2.6 um short of the pin edge | point 2. Metal4 stays open for crossing |
+| `DRT_OPT_ITERS` | 24 (was 64) | a run stuck on a few violations now finishes the flow and writes its reports instead of timing out |
+| `SETUP_VIOLATION_CORNERS` | typical only, for now | point 3; see below |
+| `HOLD_VIOLATION_CORNERS` | all | a hold failure cannot be cured after tape-out |
+
+**On the corner setting.** After the clock tree, the repair step had the worst
+corner (slow: 1.08 V, 125 C) at +0.12 ns of setup slack at 60 MHz, by its own
+estimate; the typical corner had +5.4 ns after global routing. So the slow
+corner may well meet 60 MHz, but with a tenth of a nanosecond in hand before
+routing, and a miss of any size would fail a four-hour build. Until a routed
+run gives the real figure, setup is enforced at the typical corner, where the
+demo board runs the chip, and reported at all three; hold is enforced at all
+three. If the slow corner does meet, the setting goes back to all corners. The
+write-up must give the measured slack per corner either way.
+
+The report also had a blind spot, now fixed: OpenROAD's own log for the routing
+step stays empty while it runs, so the summary of this run had no routing
+section. It now reads the flow's console log and the router's report files.
 
 ## The run of 23 December (cancelled)
 
@@ -46,19 +121,21 @@ Three things follow.
 
    The 120 are the memories' own inputs, which need about 0.5 ns. So 0.1 ns of
    uncertainty with the hold margins left at 0.1 / 0.05 keeps 0.2 ns in hand and
-   removes nearly all of the delay cells. Clock skew will add some back.
-3. **Setup is met at the typical corner, with nothing to spare.** After the
-   clock tree 286 endpoints failed by up to 3.3 ns; repair brought the worst to
-   +0.02 ns against a 0.05 ns target. The logic is not deep (the same netlist
-   with light loads has 5.2 ns of gate delay on its longest path); the time goes
-   into loads and wire. The slow-corner library is about 1.6 times slower, so
-   that corner cannot be expected to make 60 MHz; the write-up should give the
-   measured figure per corner once a run finishes.
+   was expected to remove nearly all of the delay cells. It removed half: the
+   table is for the typical corner, and the repair also runs at the fast one
+   (see the run of 25 December).
+3. **Setup was met with nothing to spare, at the slow corner.** After the
+   clock tree 286 endpoints failed by up to 3.3 ns and repair brought the worst
+   to +0.02 ns. Those figures are for the worst of the three corners the repair
+   step loads, which is the slow one; this page first read them as the typical
+   corner's. The logic is not deep (the same netlist with light loads has
+   5.2 ns of gate delay on its longest path); the time goes into loads and
+   wire.
 
 Also seen: all 43 pins enter on the top edge between x = 30 and 191 um, above
 the upper memory, so that corner has to stay free of macros.
 
-## What changed
+## What changed after the first run
 
 `src/config.json`:
 
@@ -114,12 +191,13 @@ or runs out of time, and keeps the run's logs as an artifact named
 | variant | question it answers |
 |---|---|
 | `base` | does the checked-in configuration route? |
-| `old` | would the cancelled run have routed? |
-| `adj0`, `adj30` | how much reserve should the global router keep? |
+| `m2open` | control: was it the Metal2 over the memories? |
+| `halo` | do the memories' pin faces need more room? |
+| `adj0` | should the global router plan with every track? |
 | `d52`, `d60` | spread the cells or pack them? |
 | `td` | does timing-driven placement buy setup margin, and what does it cost in wire? |
-| `grtfix` | does a second repair after global routing help the slow corner? |
-| `halo` | do the memories' pin faces need more room? |
+| `grtfix` | does a second repair after global routing help? |
+| `hold05` | what a 0.05 ns hold margin saves in buffers (at the fast corner most paths sit between 0.15 and 0.2 ns) |
 | `nt12` | what 12 threads buy |
 | `fifo8`, `lean` | what 8-byte FIFOs buy, alone and with 12 threads |
 
@@ -139,15 +217,19 @@ By hand, on any LibreLane run directory:
 
     python3 flow/report.py runs/wokwi
 
-## Checks after these changes
+## Checks after the changes of 25 December
 
 Run here, on RTL and on a locally synthesised netlist, not on a layout:
 
-- Lockstep against the model: 100,000 random programs at 16 threads and 40,000
-  at 12, all equal, once a false alarm in the comparison itself was removed
-  (docs/VERIFICATION.md, section 1). With the leaf order left naive, the 12-thread build fails
-  within the first dozen programs, so the test does see what the change fixes.
-- Protocol suite on RTL: 17 of 17 at 16 threads; 17 of 17 at 12 threads. With
-  8-byte FIFOs, 16 of 17: Ethernet transmit underruns.
-- Protocol suite on gates (netlist from `syn/synth.sh`, zero delay, 16 threads): 17 of 17.
-- Lint clean (Verilator `-Wall`, Yosys `check`) at 16/16, 12/8, 9 and 13 threads.
+- Lockstep against the model: 150,000 random programs at 16 threads and 25,000
+  at 12, all equal, with the rebuilt generator (docs/VERIFICATION.md).
+- Aimed planted bugs in the family logic: 17 of 17 caught.
+- Protocol suite on RTL: 17 of 17. On gates (netlist from `syn/synth.sh`, zero
+  delay): 17 of 17.
+- Lint clean (Verilator `-Wall`, Yosys `check`) at 16 threads and at 12 with
+  8-byte FIFOs.
+- `flow/report.py` on the log of the 25 December run, rebuilt into a run
+  directory with an empty routing log as on the runner. The violation list and
+  map were tested on made-up report files, because the real ones are in the
+  artifact and not in the log; their exact format is an assumption until a run
+  confirms it.

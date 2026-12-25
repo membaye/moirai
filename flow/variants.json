@@ -1,18 +1,17 @@
 {
   "base":   {"note": "src/config.json and the RTL as checked in"},
 
-  "old":    {"note": "control: the flow settings of the run that was cancelled on 23 Dec",
-             "config": {"CLOCK_UNCERTAINTY_CONSTRAINT": 0.25, "GRT_ADJUSTMENT": 0.3, "GRT_OVERFLOW_ITERS": 50,
-                        "PL_TARGET_DENSITY_PCT": 60}},
-
   "adj0":   {"note": "global router sees every track",          "config": {"GRT_ADJUSTMENT": 0.0}},
-  "adj30":  {"note": "global router keeps 30 % in reserve",     "config": {"GRT_ADJUSTMENT": 0.3}},
   "d52":    {"note": "cells spread thinner",                    "config": {"PL_TARGET_DENSITY_PCT": 52}},
   "d60":    {"note": "cells packed tighter",                    "config": {"PL_TARGET_DENSITY_PCT": 60}},
   "td":     {"note": "timing-driven placement",                 "config": {"PL_TIMING_DRIVEN": true}},
   "grtfix": {"note": "repair slew and timing again after global routing",
              "config": {"RUN_POST_GRT_DESIGN_REPAIR": true, "RUN_POST_GRT_RESIZER_TIMING": true}},
   "halo":   {"note": "keep cells 30 um away from the memories' pin faces", "config": {"FP_MACRO_VERTICAL_HALO": 30}},
+  "m2open": {"note": "control: let Metal2 cross the memories again", "config": {"ROUTING_OBSTRUCTIONS": null}},
+
+  "hold05": {"note": "hold margin 0.05 ns instead of 0.1: far fewer hold buffers, half the cushion",
+             "config": {"PL_RESIZER_HOLD_SLACK_MARGIN": 0.05}},
 
   "nt12":   {"note": "12 threads instead of 16",                "defines": ["MOIRAI_NT=12"]},
   "fifo8":  {"note": "8-byte host FIFOs instead of 16 (Ethernet transmit would have to move to data memory)",         "defines": ["MOIRAI_FIFO_AW=3"]},

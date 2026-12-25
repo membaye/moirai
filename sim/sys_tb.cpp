@@ -32,7 +32,7 @@ int main(int, char**) {
     for (int i = 0; i < 4; i++) { CORE(crc)[i] = init[32 + i]; CORE(poly)[i] = init[36 + i]; }
     d.cfg_lat = lat; d.cfg_od = od; d.cfg_det = flags & 1; d.cfg_mark = flags >> 1 & 1; d.cfg_wrap = flags >> 2 & 1;
     d.cfg_maska = maska; d.cfg_maskb = maskb; d.cfg_split = split; d.cfg_post = post;
-    size_t k = 0; int over = -1; uint32_t lcg = seed | 1, stale = 0, spin = 0;
+    size_t k = 0; int over = -1; uint32_t lcg = seed | 1, stale = 0, spin = 0, nspin = 0;
     std::vector<uint32_t> out, ev;
     auto log = [&](uint32_t a, uint32_t t) { ev.push_back(a); ev.push_back(t); };
     for (uint32_t c = 0; c < cyc; c++) {
@@ -93,10 +93,11 @@ int main(int, char**) {
       for (int i = 0; i < 4; i++) if (pp >> i & 1) tp[i]++;
       if (d.ev_late) log(5u << 28, c);
       else if (owe_late) log(12u << 28, c);
+      if (d.ev_spin) nspin++;                                   // the fork-failed pulse the host flag is made from
       d.clk = 0; d.eval(); out.push_back(d.pin_oe << 16 | d.pin_o);
     }
     uint32_t h[4] = {(uint32_t)over, (uint32_t)(ev.size() / 2),
-                     (uint32_t)(d.wp | d.rp << 16), (uint32_t)(d.frozen | d.trig << 1 | d.ovf << 2 | d.dropped << 3 | TAPE(put_v) << 4 | d.max_lag << 8)};
+                     (uint32_t)(d.wp | d.rp << 16), (uint32_t)(d.frozen | d.trig << 1 | d.ovf << 2 | d.dropped << 3 | TAPE(put_v) << 4 | d.max_lag << 8 | (nspin & 0xffff) << 16)};
     fwrite(h, 4, 4, stdout);
     fwrite(ev.data(), 4, ev.size(), stdout); fwrite(out.data(), 4, out.size(), stdout);
     for (int i = 0; i < 512; i++) { uint32_t v = r->sys_top__DOT__dmem__DOT__m[i]; fwrite(&v, 4, 1, stdout); }

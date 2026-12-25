@@ -388,15 +388,17 @@ module moirai_core #(
   wire do_spin  = fx & (op == O_SPIN);
   assign spawn_ack = spawn_req & any_free & ~do_spin;
 
-  // END wakes a joining ancestor that has no other descendant left
+  // END wakes a joining ancestor that has no other descendant left.  Like a join,
+  // it must see the family as this same instruction leaves it: a thread the
+  // instruction cuts no longer counts, and a child it forks does.
   reg [NT-1:0] jwake;
   always @* begin : join_blk
     integer a, k;
     reg other;
     for (a = 0; a < NT; a = a + 1) begin
-      other = 1'b0;
+      other = do_spin & any_free;
       for (k = 0; k < NT; k = k + 1)
-        if (k[TW-1:0] != xth && st[k] != S_FREE && anc[k][a]) other = 1'b1;
+        if (k[TW-1:0] != xth && st[k] != S_FREE && !victims[k] && anc[k][a]) other = 1'b1;
       jwake[a] = isjoin[a] & anc[xth][a] & ~other;
     end
   end

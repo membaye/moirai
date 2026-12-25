@@ -20,7 +20,7 @@ The simulation also checks two invariants on every cycle: the word the host port
 
 Cases start from random register, CRC and polynomial contents, and with the clock near 2^12, 2^16 and beyond, so that time stamps cross their wrap points. The host port reads memory at random moments during every case to keep the memory port contended.
 
-A failure prints its seed; `python3 tools/lockstep.py 1 seed` reruns it.
+A failure prints the case's name, such as `51702992285/10060`; `python3 tools/lockstep.py one 51702992285/10060` reruns that case and lists its program. (A name gives the same case only with the generator of the same commit.)
 
 The thread count is a build option (it may have to come down for the layout to route), and the model takes the same number: `MOIRAI_NT=12 sh sim/build.sh`, then `MOIRAI_NT=12 python3 tools/lockstep.py 20000`. With fewer than 16 threads the tree that picks the next thread is no longer balanced, and a tree that simply numbers its leaves left to right breaks the order rule: such a build fails within the first dozen random programs, with thread 4 run ahead of thread 0 at the same instant. The leaves are dealt so that the rule holds for any count, and both 16 and 12 pass 20,000 programs.
 
@@ -31,6 +31,21 @@ This found real bugs in this round of work, each of which no directed test would
 | ring comparison, clock near 2^16 | a drive record stamped three cycles ahead got the previous epoch when it should have got the next |
 | record order | after a retried instruction, a different thread's instruction at the same pc was accepted as the retry's refetch, and two threads swapped places |
 | earlier rounds | a join that missed a child forked by the same instruction; an overrun noticed a cycle late by the test itself |
+| CI, 25 December, case 51702992285/10060 | a thread that forked a child and ended in the same instruction woke its joining parent, although the new child was that parent's descendant. Reading the fix back found the mirror image: an end that also cut the joiner's last other descendants left the joiner asleep for good |
+
+### What the 25 December bug said about the test
+
+That bug had been in the kernel since families were written and survived more than 200,000 random programs, on this machine and in CI, before a fresh CI seed met it. Two things were wrong with the test, and the second was the worse one.
+
+- **The combination was rare.** It needs a thread joining on its family while a descendant executes a fork and an end as one instruction. The generator picked each ingredient with a few per cent probability and independently.
+- **Most programs were barely compared.** The comparison stops when the chip falls further behind than the configured latency, because from then on lateness is the program's fault. The generator started every thread at the same instant and used latencies down to 5 cycles, so 81 % of programs were over within 30 cycles and the average program had 9 instructions compared. "20,000 programs" sounded like more than it was.
+
+Changed since:
+
+- The starting forks are spread out (one case in five keeps the pile-up, since lateness needs testing too), short latencies are rarer and fewer instructions take zero time. A general program now has about 43 instructions compared instead of 9, and 39 % run the full 1,500 cycles instead of 13 %.
+- Three programs in ten are **family programs**, of two kinds (`fam_prog`, `ladder_prog` in `tools/lockstep.py`): a soup of forks, cuts, usurps, joins and ends, each also fused with a wait, a join or an end in one instruction; and fork chains several levels deep whose last link cuts and usurps its way back up, which makes a double usurp, a usurper with children and a reused slot ordinary events. They average 80 instructions compared.
+- The fork-failed flag, which is a pulse the host port latches, was not observed at all. The simulation now counts its pulses against the failed forks.
+- `tools/planted.py` plants 17 aimed bugs in the family logic, one at a time, the two halves of this one among them. Lockstep catches all 17, the slowest after 377 random programs and the two halves of the CI bug after 15 and 97. An eighteenth entry is listed that cannot change behaviour, with the reason, and is missed as expected.
 
 It has also raised one false alarm, found on 23 December with a seed no earlier run had used. When the trace ring shares the memory with thread data, a random program can point its memory pointer into the ring and read a record there. Which record it finds depends on the physical cycle the trace wrote it in, and the model has no physical cycles, so the two disagreed about a register. That is a limit of the design (docs/TRACE.md: thread data belongs below the ring), not a fault in the chip, but the comparison treated it as one. It now stops at the first instant a thread touches the ring. By a rough count this would have failed the CI job, which draws a new seed on every push, about one run in three.
 
@@ -40,7 +55,7 @@ It has also raised one false alarm, found on 23 December with a seed no earlier 
 
 The first run of this on the present design caught 24 of 40. Most of what it missed was not bad luck but blind spots, and each one became a check: results were only visible if a program happened to export them (now every instruction is compared, with a state hash); a thread that hung looked like a thread that was late (now a retry may not go on without end, and nothing may run ahead of its time); the trace's bookkeeping was only checked loosely (now the epoch records, the freeze count and the flags are checked exactly); a missing late flag went unnoticed (now it is owed).
 
-The latest run, `python3 tools/mutate.py 20 31 1200` and `20 32 1200`, caught **28 of 40**. The 12 that survived:
+The latest run, `python3 tools/mutate.py 20 31 1200` and `20 32 1200` on 22 December, caught **28 of 40**. It has not been repeated since the generator was rebuilt on the 25th, so the figure describes the old test. The 12 that survived:
 
 | Survivors | Kind |
 |---|---|

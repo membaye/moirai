@@ -12,15 +12,17 @@
 | 14-16 Jan | Write-up, waveforms, short video | Someone else can follow it cold |
 | 17 Jan | Submit, a day early | |
 
+Done on 25 December, fourth round: two results came back. The layout routed down to 9 violations, all on Metal2, and sat there until the six-hour limit; the cause is probably wires crossing the memories on Metal2, which is now blocked (docs/LAYOUT.md). And CI's lockstep found a real kernel bug: an instruction that forks and ends at once woke a joining parent too early. Fixing it showed that most random programs had been compared for only a few instructions, so the generator was rebuilt and a set of aimed, planted bugs added (docs/VERIFICATION.md).
+
 Done on 23 December, third round: read the first full layout log (docs/LAYOUT.md). The run was cancelled in detailed routing, not failed, but it carried 4,582 avoidable hold buffers and 13,690 global-routing overflows. Flow settings changed, reset synchronised, thread count and FIFO depth made build options, and a `sweep` workflow added that lays the chip out twelve ways in parallel and reports on each.
 
 Done on 22 December, second round: trace and data memory, replay, wide I/O, full-size Ethernet receive, EEPROM emulator, quad SPI, JTAG, PS/2; receive FIFOs moved into SRAM; the two faults the first layout run and the lockstep job reported.
 
 ## Risks
 
-1. **Routing.** This is the one that can sink the entry. After the 23 December changes the cells should fill about half of the area outside the memories, with Metal3 (the only horizontal signal layer) a little over half used. Another entry has routed at that level; this one has longer wires per cell. Run the sweep, then take the largest build that routes: 16 threads, else 12 threads (10 % smaller, every test passes), else 12 threads with 8-byte FIFOs (needs Ethernet transmit moved to data memory first).
+1. **Routing.** No longer a question of room: the 25 December run got from 57,711 violations to 9 in three hours. What is left is local. If blocking Metal2 over the memories does not clear it, the next run's summary lists each remaining violation with coordinates and nets, and the fix is aimed at those (a halo at the pin faces, or a keep-out). 12 threads remain the fallback if something structural turns up.
 2. **SRAM power.** The settings are adapted from Tiny Tapeout's 256x16 example, and the placement of two 512x32 macros from the PRISM entry, which uses the same pair. The flow has not confirmed either here.
-3. **Timing after layout.** At the typical corner the first run met 60 MHz after the clock tree with 0.02 ns to spare; the slow corner will not make it. The logic is shallow (5 ns of gates), so the time is in loads and wire: the `td` and `grtfix` sweep variants test the two flow options that address that. Report the measured figure per corner in the write-up, whatever it is.
+3. **Timing after layout.** The flow repairs at all three corners. After the clock tree its own estimate had the slow corner at +0.12 ns at 60 MHz, and after global routing the typical corner had 5.4 ns in hand. That is too thin at the slow corner to know the answer before a routed run, and this flow version fails a build for any miss, so for now setup is enforced at the typical corner only and hold at all three. If the routed slow corner meets, enforce all three again. Report the measured slack per corner in the write-up.
 4. **The compiler slips.** The assembler already covers every program, so the entry stands without it.
 
 ## Test gaps to close
@@ -28,9 +30,11 @@ Done on 22 December, second round: trace and data memory, replay, wide I/O, full
 From the planted-bug run (see docs/VERIFICATION.md):
 
 - Wide I/O at widths 8 and 16, most significant bits first
-- `cut` and `join` in the same instruction
+- ~~`cut` and `join` in the same instruction~~ closed on 25 December: family programs and `tools/planted.py`
 - Catching up (`step_ok`) while another thread is ready or already fetched
 - Two survivors in pipeline control (`wrong`, `joins`) that may be equivalent; analyse or kill them
+- Rerun `tools/mutate.py` on the rebuilt generator; the 28 of 40 is from before it
+- The yield of the general generator: a third of its programs still end within 30 cycles
 - What the chip does once it is late: a late output should still come out, one cycle on
 
 Others:

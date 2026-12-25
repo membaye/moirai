@@ -92,25 +92,42 @@ def final_rows(s):
 
 
 def drc_files(d):
+    """The router's violation reports, oldest first (by the pass number in the name when there is one)."""
     out = []
     for p in glob.glob(os.path.join(d, '**', '*'), recursive=True):
-        if os.path.isfile(p) and re.search(r'\.(drc|rpt)$', p) and 'violation type' in text(p, 4096):
-            out.append(p)
-    return sorted(out, key=os.path.getmtime)
+        if os.path.isfile(p) and 'violation type' in text(p, 4096):
+            nums = re.findall(r'(\d+)', os.path.basename(p))
+            out.append((int(nums[-1]) if nums else 10 ** 9, os.path.getmtime(p), p))
+    return [p for _, _, p in sorted(out)]
 
 
 def drc_parse(path):
-    """TritonRoute report -> [(type, layer, x, y)]."""
-    v, kind = [], '?'
+    """TritonRoute report -> [(type, layer, x, y, nets)]."""
+    v, kind, src = [], '?', ''
     for line in text(path).split('\n'):
         m = re.match(r'\s*violation type:\s*(.+)', line)
-        if m: kind = m.group(1).strip(); continue
+        if m: kind = m.group(1).strip(); src = ''; continue
+        m = re.match(r'\s*srcs:\s*(.+)', line)
+        if m: src = m.group(1).strip(); continue
         m = re.search(r'bbox\s*=\s*\(\s*' + NUM + r'\s*,\s*' + NUM + r'\s*\)\s*-\s*\(\s*' + NUM + r'\s*,\s*' + NUM +
                       r'\s*\)\s*on Layer\s*(\S+)', line)
         if m:
             x0, y0, x1, y1 = (float(m.group(i)) for i in range(1, 5))
-            v.append((kind, m.group(5), (x0 + x1) / 2, (y0 + y1) / 2))
+            v.append((kind, m.group(5), (x0 + x1) / 2, (y0 + y1) / 2, src))
     return v
+
+
+def where(x, y):
+    """Plain words for a spot on the die."""
+    for name, (x0, y0, x1, y1) in MACROS.items():
+        face = y1 if name == 'imem' else y0          # the side the signal pins are on
+        if x0 - 1 <= x <= x1 + 1:
+            if abs(y - face) <= 3: return f"at {name}'s pin row (x {x - x0:.1f} along it)"
+            if y0 <= y <= y1: return f'over {name}, {abs(y - face):.0f} um from its pins'
+            if abs(y - face) <= 30 and (y > y1 or y < y0): return f"{abs(y - face):.0f} um in front of {name}'s pins"
+    if x <= 421: return 'in the pocket above dmem, under the pins' if y > 531 else 'between the memories' if 195 < y < 340 else 'left column'
+    if y > DIE[1] - 12 and x < 200: return 'at the top-edge pins'
+    return 'in the logic'
 
 
 def heat(points, cols=64, rows=20):
@@ -149,14 +166,28 @@ def sta_paths(d, n=8):
 
 
 def metrics(run, st):
-    for p in [os.path.join(run, 'final', 'metrics.json')] + [os.path.join(d, 'state_out.json') for _, _, d in reversed(st)]:
+    """The newest metrics, and for each the step that last changed it.  The mid-flow timing steps look at
+    one corner only, so the other corners' numbers can be much older than they seem."""
+    cur, since, src = {}, {}, None
+    for n, name, d in st:
         try:
-            j = json.load(open(p))
+            j = json.load(open(os.path.join(d, 'state_out.json')))
         except (OSError, ValueError):
             continue
         j = j.get('metrics', j) if isinstance(j, dict) else None
-        if isinstance(j, dict) and j: return j, os.path.relpath(p, run)
-    return {}, None
+        if not isinstance(j, dict) or not j: continue
+        for key, v in j.items():
+            if cur.get(key, None) != v: since[key] = f'{n}-{name}'
+        cur, src = j, os.path.relpath(os.path.join(d, 'state_out.json'), run)
+    try:
+        j = json.load(open(os.path.join(run, 'final', 'metrics.json')))
+        if isinstance(j, dict) and j:
+            for key, v in j.items():
+                if cur.get(key, None) != v: since[key] = 'final'
+            cur, src = j, 'final/metrics.json'
+    except (OSError, ValueError):
+        pass
+    return cur, src, since
 
 
 def collect(run):
@@ -165,6 +196,17 @@ def collect(run):
     if not st: return r
     for n, name, d in st:
         s = step_log(d)
+        if 'detailedrouting' in name:
+            # OpenROAD's own log is written in blocks and can be empty for hours; the flow's console log is not
+            if 'Number of violations' not in s:
+                f = text(os.path.join(run, 'flow.log'))
+                i = f.rfind("OpenROAD.DetailedRouting'")
+                if i >= 0: s = s + '\n' + f[i:]
+            fs = drc_files(d)
+            if fs:
+                r['drc_file'] = os.path.relpath(fs[-1], run); r['drc'] = drc_parse(fs[-1])
+                r['drc_counts'] = [(os.path.basename(p), len(drc_parse(p))) for p in fs[-12:]]
+            if not s: r['drt'] = dict(step=f'{n}-{name}', violations=[], started=0, progress=None, done=False, nets=None)
         if not s: continue
         if 'yosys-synthesis' in name:
             r['synth_area'] = last(r"Chip area for (?:top )?module '[^']*':\s*" + NUM, s)
@@ -199,20 +241,19 @@ def collect(run):
         if 'detailedrouting' in name:
             viol = [int(x) for x in re.findall(r'Number of violations = (\d+)', s)]
             r['drt'] = dict(step=f'{n}-{name}', violations=viol,
-                            started=len(re.findall(r'Start \d+\w* optimization iteration', s)),
+                            started=len(re.findall(r'Start \d+\w* [a-z ]*iteration', s)),
                             progress=last(r'Completing (\d+)% with (\d+) violations', s, int),
                             done=bool(re.search(r'DRT-0198|Complete detail routing', s)),
                             nets=last(r'Number of nets:\s*(\d+)', s, int))
-            fs = drc_files(d)
-            if fs:
-                v = drc_parse(fs[-1]); r['drc_file'] = os.path.relpath(fs[-1], run); r['drc'] = v
         if re.search(r'sta(pre|mid|post)pnr', name):
             p = sta_paths(d)
             if p: r['paths'] = (f'{n}-{name}', p)
-    r['metrics'], r['metrics_from'] = metrics(run, st)
+    r['metrics'], r['metrics_from'], r['metrics_since'] = metrics(run, st)
     r['gds'] = bool(glob.glob(os.path.join(run, 'final', 'gds', '*.gds')))
     err = text(os.path.join(run, 'error.log'))
     r['errors'] = [l for l in err.split('\n') if l.strip()][-12:]
+    fl = text(os.path.join(run, 'flow.log'))
+    r['flow_tail'] = [l.rstrip() for l in fl.split('\n') if l.strip()][-14:] if r['gds'] or (r['drt'] and r['drt']['done']) else []
     return r
 
 
@@ -224,9 +265,11 @@ def brief(r):
         if 'Total' in t: out.append(f"global routing {t['Total'][2]:.1f}% used, overflow {t['Total'][5]}")
     d = r['drt']
     if d:
-        out.append(f"detailed routing pass {max(0, d['started'] - 1)}" +
-                   (f", violations by pass {d['violations']}" if d['violations'] else ', first pass still running') +
+        out.append(f"detailed routing pass {max(len(d['violations']), d['started'] - 1, 0)}" +
+                   (f", violations by pass {'..' if len(d['violations']) > 8 else ''}{d['violations'][-8:]}" if d['violations'] else ', first pass still running') +
                    (f", now {d['progress'][0]}% with {d['progress'][1]}" if d['progress'] else ''))
+    if r.get('drc') and len(r['drc']) <= 12:
+        out.append('left: ' + ', '.join(f'{kind} {lay} ({x:.1f}, {y:.1f}) {where(x, y)}' for kind, lay, x, y, _ in r['drc']))
     if r['gds']: out.append('GDS written')
     return '; '.join(out)
 
@@ -298,22 +341,39 @@ def markdown(r, label):
         if d['progress'] and not d['done']: o.append(f"\nLast progress line: {d['progress'][0]}% of a pass, {d['progress'][1]:,} violations.")
         if d['done']: o.append('\nRouting completed.')
         o.append('')
-    if r.get('drc'):
+    if r.get('drc_counts') and not (d and d['violations']):
+        o += ["Violations by the router's own report files: " + ', '.join(f'{name} {n:,}' for name, n in r['drc_counts']), '']
+    if r.get('drc') is not None:
         v = r['drc']; by = {}
-        for kind, lay, x, y in v: by[(kind, lay)] = by.get((kind, lay), 0) + 1
+        for kind, lay, x, y, src in v: by[(kind, lay)] = by.get((kind, lay), 0) + 1
         o += [f"### Where the router is stuck (`{r['drc_file']}`, {len(v):,} markers)", '',
-              ', '.join(f'{kind} on {lay}: {n:,}' for (kind, lay), n in sorted(by.items(), key=lambda z: -z[1])[:10]), '',
-              '```', heat([(x, y) for _, _, x, y in v]), '```', '']
+              ', '.join(f'{kind} on {lay}: {n:,}' for (kind, lay), n in sorted(by.items(), key=lambda z: -z[1])[:10]), '']
+        if 0 < len(v) <= 60:
+            o += ['| # | kind | layer | x um | y um | where | between |', '|---|---|---|---|---|---|---|']
+            o += [f'| {i + 1} | {kind} | {lay} | {x:.2f} | {y:.2f} | {where(x, y)} | `{src[:110]}` |'
+                  for i, (kind, lay, x, y, src) in enumerate(sorted(v, key=lambda z: (z[2], z[3])))]
+            o.append('')
+        if v: o += ['```', heat([(x, y) for _, _, x, y, _ in v]), '```', '']
     # ---- timing
     m = r['metrics']
     if m:
+        since = r.get('metrics_since', {})
+        corners = sorted({key.split('corner:')[1] for key in m if 'corner:' in key})
+        if corners:
+            o += ['### Timing by corner', '', '| corner | setup slack ns | setup failures | hold slack ns | hold failures | as of step |', '|---|---|---|---|---|---|']
+            for c in corners:
+                g = lambda key: m.get(f'{key}__corner:{c}')
+                f = lambda v, sign=False: '-' if v is None else (f'{v:+.3f}' if sign else f'{v}')
+                o.append(f"| {c} | {f(g('timing__setup__ws'), True)} | {f(g('timing__setup_vio__count'))} | {f(g('timing__hold__ws'), True)} | "
+                         f"{f(g('timing__hold_vio__count'))} | {since.get(f'timing__setup__ws__corner:{c}', '?')} |")
+            o += ['', 'A corner whose numbers date from `staprepnr` was last timed on the unbuffered netlist, before placement: ignore it.', '']
         o += [f"### Metrics (`{r['metrics_from']}`)", '']
-        want = ('timing__setup__ws', 'timing__hold__ws', 'timing__setup_vio__count', 'timing__hold_vio__count',
-                'route__drc_errors', 'route__wirelength', 'antenna__violating', 'design__max_slew_violation__count',
-                'design__max_cap_violation__count', 'design__instance__utilization', 'design__instance__area__stdcell',
-                'drc_error', 'lvs', 'xor_difference', 'design__violations', 'ir__drop__worst', 'clock__skew__worst_setup')
-        rows = sorted((key, v) for key, v in m.items() if any(w in key for w in want) and not isinstance(v, (dict, list)))
-        o += ['| metric | value |', '|---|---|'] + [f'| {key} | {v:.4g} |' if isinstance(v, float) else f'| {key} | {v} |' for key, v in rows[:70]]
+        want = ('route__drc_errors', 'route__wirelength', 'antenna__violating', 'design__instance__utilization', 'design__instance__area__stdcell',
+                'drc_error', 'lvs', 'xor_difference', 'design__violations', 'clock__skew__worst_setup', 'timing__setup__ws', 'timing__hold__ws',
+                'design__max_slew_violation__count', 'design__max_cap_violation__count', 'route__antenna')
+        rows = sorted((key, v) for key, v in m.items() if any(w in key for w in want) and 'corner:' not in key and not isinstance(v, (dict, list)))
+        o += ['| metric | value | as of step |', '|---|---|---|'] + \
+             [f"| {key} | {v:.4g} | {since.get(key, '')} |" if isinstance(v, float) else f"| {key} | {v} | {since.get(key, '')} |" for key, v in rows[:60]]
         o.append('')
     if r.get('paths'):
         name, p = r['paths']
@@ -321,6 +381,8 @@ def markdown(r, label):
              [f'| {s:+.2f} | {c} | `{a}` | `{b}` |' for s, c, a, b in p] + ['']
     if r['errors']:
         o += ['### error.log (tail)', '', '```'] + [e[:300] for e in r['errors']] + ['```', '']
+    if r.get('flow_tail'):
+        o += ['### How the flow ended (flow.log, last lines)', '', '```'] + [e[:300] for e in r['flow_tail']] + ['```', '']
     return '\n'.join(o)
 
 
@@ -354,7 +416,7 @@ def main(a):
     if out:
         os.makedirs(out, exist_ok=True)
         open(os.path.join(out, 'summary.md'), 'w').write(md + '\n')
-        slim = {key: v for key, v in r.items() if key not in ('drc',)}
+        slim = dict(r)
         json.dump(slim, open(os.path.join(out, 'summary.json'), 'w'), indent=1, default=str)
         keep(run, out)
 

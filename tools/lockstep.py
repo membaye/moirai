@@ -22,7 +22,7 @@ END = 0xF << 28 | 7 << 25
 class Case:
     """One run: program, stimulus and settings."""
     def __init__(s, **kw):
-        s.lat = 10; s.od = 0; s.t0 = 0; s.det = s.mark = s.wrap = False; s.mem_mode = False; s.both = False
+        s.lat = 10; s.od = 0; s.t0 = 0; s.det = s.mark = s.wrap = False; s.mem_mode = False; s.both = False; s.fam = False
         s.maska = s.maskb = 0; s.split = 0; s.post = 0; s.seed = 1
         s.spawns = []; s.tx = [[], [], [], []]; s.mem = [0] * 1024; s.pins = [0] * 400; s.init = [0] * 40
         s.__dict__.update(kw)
@@ -41,7 +41,8 @@ class Sim:
         over, ne, ptr, st = struct.unpack('<iIII', s.p.stdout.read(16))
         ev = rd(2 * ne); out = rd(len(c.pins)); mem = rd(512)
         return dict(over=over, ev=list(zip(ev[::2], ev[1::2])), out=out, mem=mem, wp=ptr & 0xffff, rp=ptr >> 16,
-                    frozen=st & 1, trig=st >> 1 & 1, ovf=st >> 2 & 1, dropped=st >> 3 & 1, put_pending=st >> 4 & 1, max_lag=st >> 8)
+                    frozen=st & 1, trig=st >> 1 & 1, ovf=st >> 2 & 1, dropped=st >> 3 & 1, put_pending=st >> 4 & 1,
+                    max_lag=st >> 8 & 31, spin_pulses=st >> 16)
 
 def subseq(a, b):
     """Is a a subsequence of b?"""
@@ -100,6 +101,8 @@ def compare(sim, c, stats=None):
     if a != b: return f'signals differ: chip {a[:6]} model {b[:6]}', g, end
     a = [t0 + t for x, t in r['ev'] if x >> 28 == 4 and t0 + t < lim]
     if a != [t for t in g.failed if t < lim]: return f'failed forks: chip {a} model {g.failed}', g, end
+    n4 = sum(x >> 28 == 4 for x, t in r['ev'])
+    if r['spin_pulses'] != n4 & 0xffff: return f"{n4} forks failed but the fork-failed flag pulsed {r['spin_pulses']} times", g, end
     late = [t for x, t in r['ev'] if x >> 28 == 5]
     if r['over'] < 0 and late: return f'late flag at cycle {late[0]} without a late instruction', g, end
     st['records'] += len(b)
@@ -196,7 +199,7 @@ def rnd_prog(R, n, mem_mode, both=False):
         r = R.random()
         if op == 5: P.append(5 << 28 | reg() << 24 | R.choice([R.randrange(4,40), R.randrange(65536)])); continue
         if calm and op in (3,) and r < .5: r = .5
-        if r < .30: am, aa = 0, 0
+        if r < .20: am, aa = 0, 0
         elif r < .62: am, aa = 0, R.choice([20,33,47,60,90,127] if calm else [1,2,3,5,8,13,20,33,60,127])
         elif r < .72: am, aa = 1, R.randrange(4) << 4 | reg()
         elif r < .93: am, aa = R.randrange(2, 7), pinr() if R.random() < .3 else R.randrange(12) if R.random() < .4 else hot
@@ -237,24 +240,97 @@ def rnd_prog(R, n, mem_mode, both=False):
               15 << 28 | R.choice([0, 30, 70]) << 18, 15 << 28 | R.choice([20, 50]) << 18, END]
     return P
 
-def root(prog, sp):
-    # one host-started thread forks the others: host starts are asynchronous, forks are not
-    b = len(prog)
-    return prog + [6 << 28 | f << 14 | 1 << 13 | pc for pc, f in sp] + [END], [(b, 0)]
+def fam_prog(R, n):
+    """Mostly forks, cuts, joins and ends, each also combined in one instruction with a wait, a join or an end.
+    Families are where an instruction changes what other threads are waiting for, so they get their own diet.
+    Every third instruction is a plain wait and every fork or jump lands on one: a child that started by
+    forking again at once would pile a whole tree onto one instant, and the chip must keep up to be compared."""
+    P = []; pads = list(range(0, n, 3))
+    for i in range(n):
+        if i % 3 == 0: P.append(15 << 28 | R.choice([2, 3, 5, 7, 11, 16, 24, 37]) << 18); continue
+        tgt = R.choice(pads); r = R.random(); w = R.random()
+        if w < .08: am, aa = 0, 0
+        elif w < .55: am, aa = 0, R.choice([2, 3, 5, 8, 13, 20, 33, 47])
+        elif w < .75: am, aa = 7, 1                                    # then join
+        elif w < .90: am, aa = 7, 0                                    # then end
+        else: am, aa = R.randrange(2, 7), R.randrange(12)
+        if r < .40: op, lo = 6, (R.randrange(4) << 14 | 1 << 13 if R.random() < .3 else 0) | tgt
+        elif r < .62: op, lo = 7, R.randrange(2) << 16 | R.randrange(2) << 9 | tgt
+        elif r < .76: op, lo = 15, 1 << 14 | R.randrange(16)           # sig, so the order shows in the records
+        elif r < .88:
+            c = R.randrange(14); arg = R.choice([0, 1, 2, 3, 8, 9]) if c not in (5, 6, 9, 10) else R.randrange(12)
+            op, lo = 3, c << 14 | arg << 9 | tgt
+            if am == 0 and aa == 0: aa = R.choice([2, 5, 20])
+        else: op, lo = 15, 0
+        P.append(op << 28 | am << 25 | aa << 18 | lo)
+    return P
+
+def ladder_prog(R):
+    """A chain of forks a few levels deep.  Each level forks the next and then joins, waits, cuts or ends;
+    the last link cuts, usurps and forks its way back up.  This makes the rare things common: a thread that
+    usurps twice, a usurper with children of its own, a freed slot taken by a newcomer that then joins or
+    cuts, and an end, a cut or a fork that lands in the same instruction as a join or an end.
+    Each level starts with a wait, for the same reason as above."""
+    D = R.randrange(2, 6); P = []; fix = []; start = []
+    SPIN, CUT, NOP = 6 << 28, 7 << 28, 15 << 28
+    def tm(join=.15, end=.1):
+        w = R.random()
+        if w < join: return 7 << 25 | 1 << 18
+        if w < join + end: return 7 << 25
+        return 0 if w < join + end + .08 else R.choice([2, 3, 5, 8, 13, 21, 34, 55]) << 18
+    pad = lambda: P.append(NOP | R.choice([2, 3, 5, 7, 11, 16, 24]) << 18)
+    def spin(level, **kw): fix.append((len(P), level)); P.append(SPIN | tm(**kw))
+    for i in range(D):
+        start.append(len(P)); pad()
+        spin(i + 1, join=.2, end=.15)
+        if R.random() < .3: spin(i + 1, join=.2, end=.1)
+        for _ in range(R.randrange(0, 3)):
+            r = R.random()
+            if r < .30: P.append(NOP | 7 << 25 | 1 << 18); pad()                 # join
+            elif r < .50: P.append(NOP | R.choice([3, 8, 20, 40]) << 18)         # wait
+            elif r < .65: P.append(CUT | R.randrange(2) << 16 | tm())            # cut or usurp
+            elif r < .80: P.append(NOP | 1 << 14 | R.randrange(16) | tm(0, 0))   # sig
+            else: spin(R.randrange(D + 1), join=.1, end=.1)
+        if R.random() < .25: fix.append((len(P), i)); P.append(3 << 28 | R.choice([2, 5, 20]) << 18)   # go round again
+        else: P.append(NOP | 7 << 25 | (R.random() < .3) << 18)                  # end, or join then fall through
+    start.append(len(P)); pad()
+    for _ in range(R.randrange(2, 7)):
+        r = R.random()
+        if r < .40: P.append(CUT | 1 << 16 | tm(.15, .05))                       # usurp
+        elif r < .55: P.append(CUT | tm(.15, .05))
+        elif r < .80: spin(R.randrange(D + 1), join=.15, end=.05)
+        elif r < .90: P.append(NOP | 1 << 14 | R.randrange(16))
+        else: P.append(NOP | R.choice([1, 4, 9]) << 18)
+    if R.random() < .3: fix.append((len(P), D)); P.append(3 << 28 | R.choice([1, 3, 9]) << 18)
+    else: P.append(NOP | 7 << 25)
+    for at, level in fix: P[at] |= start[level]
+    return P
+
+def root(prog, sp, R=None):
+    # one host-started thread forks the others: host starts are asynchronous, forks are not.
+    # It waits between forks, or the children would all start late; one case in five keeps the pile-up.
+    b = len(prog); gap = (lambda: 0) if R is None or R.random() < .2 else (lambda: R.choice([6, 9, 14, 22, 35]) << 18)
+    return prog + [6 << 28 | gap() | f << 14 | 1 << 13 | pc for pc, f in sp] + [END], [(b, 0)]
 
 def make(seed, cyc=1500):
     R = random.Random(seed); c = Case(seed=R.getrandbits(31))
     c.mem_mode = R.random() < .35; c.both = not c.mem_mode and R.random() < .3
-    prog = rnd_prog(R, R.choice([8, 16, 40]), c.mem_mode, c.both); act = R.choice([.01, .05, .2])
+    c.fam = R.random() < .3; ladder = c.fam and R.random() < .5
+    prog = ladder_prog(R) if ladder else fam_prog(R, R.choice([6, 10, 16, 30])) if c.fam else \
+           rnd_prog(R, R.choice([8, 16, 40]), c.mem_mode, c.both)
+    act = R.choice([.01, .05, .2])
     v = 0; c.pins = []
     for _ in range(cyc):
         if R.random() < act: v ^= 1 << R.randrange(12)
         c.pins.append(v)
     sp = [(R.randrange(len(prog)), R.randrange(4)) for _ in range(R.randrange(1, 5))]
+    if ladder: sp = [(0, R.randrange(4))]
+    elif c.fam: sp = [(3 * R.randrange((len(prog) + 2) // 3), R.randrange(4)) for _ in range(R.randrange(1, 3))]
     c.tx = [[R.randrange(256) for _ in range(R.choice([0, 3, 40]))] for _ in range(4)]
-    c.lat = R.choice([5, 8, 11, 14, 16]); c.od = R.getrandbits(16) & 0xff
-    if len(prog) > 40 or R.random() < .3: sp += [(len(prog) - 7 if len(prog) not in (8, 16, 40) else 0, 0)]
-    c.prog, c.spawns = root(prog, sp)
+    c.lat = R.choice([5, 8, 8, 11, 11, 14, 14, 16, 16, 16, 16, 16]); c.od = R.getrandbits(16) & 0xff   # a short latency ends a case early
+    if c.fam and R.random() < .7: c.lat = 16                           # room for several threads at one instant
+    if not c.fam and (len(prog) > 40 or R.random() < .3): sp += [(len(prog) - 7 if len(prog) not in (8, 16, 40) else 0, 0)]
+    c.prog, c.spawns = root(prog, sp, R)
     c.t0 = R.choice([0, 0, 4096 - R.randrange(1400), 65536 - R.randrange(1400), 5 * 65536 + 12288 - R.randrange(1400)])
     c.det = R.random() < .5; c.mark = R.random() < .5
     c.mem = [R.getrandbits(16) for _ in range(1024)]
@@ -272,12 +348,23 @@ def campaign(n, seed, cyc=1500, verbose=True):
         try: err, g, end = compare(sim, c, st)
         except Livelock: st['zero-time loop'] += 1; continue
         st['overran' if end < cyc - 24 else 'full length'] += 1; st['instructions'] += g.steps
+        if c.fam: st['family programs'] += 1; st['family instructions'] += g.steps
         st['cycles compared'] += max(0, end); st['forks failed'] += g.spinfail
         cov.update(g.cov)
         if err:
-            print(f'MISMATCH seed {seed}/{i} lat {c.lat} {"memory" if c.mem_mode else "both" if c.both else "trace"}: {err}'); return False
+            print(f'MISMATCH seed {seed}/{i} lat {c.lat} {"memory" if c.mem_mode else "both" if c.both else "trace"}{" family" if c.fam else ""}: {err}'); return False
     if verbose: print(dict(st)); print('executed:', ' '.join(f'{k}:{v}' for k, v in sorted(cov.items())))
     return True
 
+def one(name):
+    """Rerun one case by the name a failure printed, such as 51702992285/10060, and list its program.
+    The same name gives the same case only with the generator of the same commit."""
+    c = make(name); err, g, end = compare(Sim(), c)
+    print(f'lat {c.lat}  start {c.t0}  {"memory" if c.mem_mode else "both" if c.both else "trace"}{" family" if c.fam else ""}  host starts {c.spawns}')
+    for i, w in enumerate(c.prog): print(f'{i:3d}: {w:08x}')
+    print(f'compared {end} cycles, {g.steps} instructions:', err or 'equal')
+    return not err
+
 if __name__ == '__main__':
+    if len(sys.argv) > 2 and sys.argv[1] == 'one': sys.exit(not one(sys.argv[2]))
     ok = campaign(int(sys.argv[1]) if len(sys.argv) > 1 else 300, sys.argv[2] if len(sys.argv) > 2 else 'a'); sys.exit(not ok)
