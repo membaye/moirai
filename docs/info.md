@@ -1,6 +1,6 @@
 ## How it works
 
-Moirai runs up to 16 threads that wait on edges and delays, like the event kernel of a Verilog simulator. Each thread keeps its own logical time. Inputs are read from a 16-cycle history and outputs are written to a 16-slot schedule, so pin timing does not depend on when a thread was given the processor. Threads can fork (`spin`), wait (`@pos`, `#n`) and kill (`cut`, `usurp`), which makes timeouts, START/STOP detection and clock recovery one or two instructions each.
+Moirai runs up to 16 threads (12 in the layout currently in the flow; the count is a build option) that wait on edges and delays, like the event kernel of a Verilog simulator. Each thread keeps its own logical time. Inputs are read from a 16-cycle history and outputs are written to a 16-slot schedule, so pin timing does not depend on when a thread was given the processor. Threads can fork (`spin`), wait (`@pos`, `#n`) and kill (`cut`, `usurp`), which makes timeouts, START/STOP detection and clock recovery one or two instructions each.
 
 A second memory records what happens, stamped with logical time: pin edges, what the chip drove, and what the threads decoded. It is the path for received data, a logic analyser that a thread can trigger, and data memory for the threads.
 

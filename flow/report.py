@@ -206,6 +206,10 @@ def collect(run):
             if fs:
                 r['drc_file'] = os.path.relpath(fs[-1], run); r['drc'] = drc_parse(fs[-1])
                 r['drc_counts'] = [(os.path.basename(p), len(drc_parse(p))) for p in fs[-12:]]
+                r['passes'] = []                       # [(pass number, markers)], oldest first
+                for p in fs:
+                    nums = re.findall(r'(\d+)', os.path.basename(p))
+                    if nums: r['passes'].append((int(nums[-1]), text(p).count('violation type:')))
             if not s: r['drt'] = dict(step=f'{n}-{name}', violations=[], started=0, progress=None, done=False, nets=None)
         if not s: continue
         if 'yosys-synthesis' in name:
@@ -257,6 +261,34 @@ def collect(run):
     return r
 
 
+CAP = 20000          # the router's report files stop near this many markers
+
+
+def hopeless(r):
+    """A reason to stop the run now, or None.  Thresholds are several times above the one run that converged
+    (4,872 markers after pass 3, 621 after pass 5, 90 after pass 10), so a run that is merely slow survives."""
+    d = r.get('drt')
+    seq = [(i, v) for i, v in enumerate(d['violations'])] if d and d['violations'] else r.get('passes') or []
+    if not seq: return None
+    n, v = seq[-1]
+    for at, limit in ((10, 1000), (5, 5000), (3, 12000)):
+        if n >= at and v > limit:
+            return f'detailed routing has {v:,}{"+" if v >= CAP else ""} violations after pass {n}; a run that finishes is under {limit:,} by then'
+    return None
+
+
+def named(v, n=10):
+    """Which signals the violations sit on: design names with their indices dropped, most frequent first."""
+    c = {}; made = logic = 0
+    for _, _, _, _, src in v:
+        for net in re.findall(r'net:(\S+)', src):
+            if re.match(r'net\d+$', net): made += 1
+            elif re.match(r'_\d+_$', net): logic += 1
+            else:
+                key = re.sub(r'\\?\[\d+\\?\]', '[]', net); c[key] = c.get(key, 0) + 1
+    return sorted(c.items(), key=lambda z: -z[1])[:n], made, logic
+
+
 def brief(r):
     if not r['steps']: return 'no steps yet'
     out = [f"at {r['steps'][-1]}"]
@@ -264,7 +296,9 @@ def brief(r):
         t = r['grt'][0][1]
         if 'Total' in t: out.append(f"global routing {t['Total'][2]:.1f}% used, overflow {t['Total'][5]}")
     d = r['drt']
-    if d:
+    if d and not d['violations'] and r.get('passes'):
+        out.append('detailed routing, violations by pass ' + ' '.join(f'{v}{"+" if v >= CAP else ""}' for _, v in r['passes'][-8:]))
+    elif d:
         out.append(f"detailed routing pass {max(len(d['violations']), d['started'] - 1, 0)}" +
                    (f", violations by pass {'..' if len(d['violations']) > 8 else ''}{d['violations'][-8:]}" if d['violations'] else ', first pass still running') +
                    (f", now {d['progress'][0]}% with {d['progress'][1]}" if d['progress'] else ''))
@@ -337,17 +371,25 @@ def markdown(r, label):
         if d['violations']:
             o.append('Violations after each pass: **' + ' -> '.join(f'{v:,}' for v in d['violations']) + '**')
         else:
-            o.append('The first pass had not finished. (It prints nothing until it does; on this design that can take over half an hour.)')
+            if r.get('passes'):
+                o.append("Violations after each pass, from the router's report files (they stop at 20,000): **" +
+                         ' -> '.join(f'{v:,}{"+" if v >= CAP else ""}' for _, v in r['passes']) + '**')
+            else:
+                o.append('The first pass had not finished. (It prints nothing until it does; on this design that can take over half an hour.)')
         if d['progress'] and not d['done']: o.append(f"\nLast progress line: {d['progress'][0]}% of a pass, {d['progress'][1]:,} violations.")
         if d['done']: o.append('\nRouting completed.')
         o.append('')
-    if r.get('drc_counts') and not (d and d['violations']):
-        o += ["Violations by the router's own report files: " + ', '.join(f'{name} {n:,}' for name, n in r['drc_counts']), '']
+    why = hopeless(r)
+    if why: o += [f'**Not converging:** {why}.', '']
     if r.get('drc') is not None:
         v = r['drc']; by = {}
         for kind, lay, x, y, src in v: by[(kind, lay)] = by.get((kind, lay), 0) + 1
         o += [f"### Where the router is stuck (`{r['drc_file']}`, {len(v):,} markers)", '',
               ', '.join(f'{kind} on {lay}: {n:,}' for (kind, lay), n in sorted(by.items(), key=lambda z: -z[1])[:10]), '']
+        top, made, logic = named(v)
+        if top:
+            o += ['On which signals (indices dropped): ' + ', '.join(f'`{k}` {n:,}' for k, n in top) +
+                  f'; {made:,} on nets the flow made (buffers), {logic:,} on unnamed logic.', '']
         if 0 < len(v) <= 60:
             o += ['| # | kind | layer | x um | y um | where | between |', '|---|---|---|---|---|---|---|']
             o += [f'| {i + 1} | {kind} | {lay} | {x:.2f} | {y:.2f} | {where(x, y)} | `{src[:110]}` |'
@@ -358,7 +400,7 @@ def markdown(r, label):
     m = r['metrics']
     if m:
         since = r.get('metrics_since', {})
-        corners = sorted({key.split('corner:')[1] for key in m if 'corner:' in key})
+        corners = sorted({key.split('corner:')[1] for key in m if 'corner:' in key and '__' not in key.split('corner:')[1]})
         if corners:
             o += ['### Timing by corner', '', '| corner | setup slack ns | setup failures | hold slack ns | hold failures | as of step |', '|---|---|---|---|---|---|']
             for c in corners:
@@ -408,6 +450,10 @@ def main(a):
     r = collect(run)
     global DIE
     if r.get('die'): DIE = r['die']
+    if '--hopeless' in a:                 # exit 3 with the reason when the run is not worth more hours
+        why = hopeless(r)
+        if why: print(why); sys.exit(3)
+        return
     if '--brief' in a:
         print(brief(r)); return
     md = markdown(r, opt('--label'))

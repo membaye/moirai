@@ -53,7 +53,7 @@ Wide I/O puts bit `d` of the group on pin `p + d`. With `msb` the group comes fr
 
 ## State
 
-- 16 threads: pc, time, loop counter, T, frame, ancestry.
+- 16 threads: pc, time, loop counter, T, frame, ancestry. The count is a build option (9 to 16); the layout currently in the flow has 12, see LAYOUT.md.
 - 4 frames, each with registers `r0`-`r7`, CRC, polynomial, run monitor, line level, a pin remap (`pinx`, XORed onto pin numbers) and a data memory pointer. `g0`-`g7` are frame 0's registers. FIFO channel numbers are XORed with the frame, so the same program can run in several frames.
 - Data memory: 1024 halves of 16 bits, in the same SRAM as the trace (see [TRACE.md](TRACE.md)). The host reads and writes it too, so it is also the way to hand a thread a table or a frame, or to take one back.
 - CRC polynomials are left-aligned; the lowest set bit marks the width.

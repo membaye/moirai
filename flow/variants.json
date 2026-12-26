@@ -1,19 +1,15 @@
 {
-  "base":   {"note": "src/config.json and the RTL as checked in"},
-
-  "adj0":   {"note": "global router sees every track",          "config": {"GRT_ADJUSTMENT": 0.0}},
-  "d52":    {"note": "cells spread thinner",                    "config": {"PL_TARGET_DENSITY_PCT": 52}},
-  "d60":    {"note": "cells packed tighter",                    "config": {"PL_TARGET_DENSITY_PCT": 60}},
-  "td":     {"note": "timing-driven placement",                 "config": {"PL_TIMING_DRIVEN": true}},
-  "grtfix": {"note": "repair slew and timing again after global routing",
-             "config": {"RUN_POST_GRT_DESIGN_REPAIR": true, "RUN_POST_GRT_RESIZER_TIMING": true}},
-  "halo":   {"note": "keep cells 30 um away from the memories' pin faces", "config": {"FP_MACRO_VERTICAL_HALO": 30}},
-  "m2open": {"note": "control: let Metal2 cross the memories again", "config": {"ROUTING_OBSTRUCTIONS": null}},
-
-  "hold05": {"note": "hold margin 0.05 ns instead of 0.1: far fewer hold buffers, half the cushion",
-             "config": {"PL_RESIZER_HOLD_SLACK_MARGIN": 0.05}},
-
-  "nt12":   {"note": "12 threads instead of 16",                "defines": ["MOIRAI_NT=12"]},
-  "fifo8":  {"note": "8-byte host FIFOs instead of 16 (Ethernet transmit would have to move to data memory)",         "defines": ["MOIRAI_FIFO_AW=3"]},
-  "lean":   {"note": "12 threads and 8-byte FIFOs (same caveat)",             "defines": ["MOIRAI_NT=12", "MOIRAI_FIFO_AW=3"]}
+  "base":    {"note": "src/config.json as checked in: 12 threads"},
+  "t16":     {"note": "16 threads, nothing else changed", "config": {"VERILOG_DEFINES": []}},
+  "t14":     {"note": "14 threads", "config": {"VERILOG_DEFINES": ["MOIRAI_NT=14"]}},
+  "t16fan":  {"note": "16 threads; buffer a net above 20 loads, not 16", "config": {"VERILOG_DEFINES": [], "MAX_FANOUT_CONSTRAINT": 20}},
+  "t16pad":  {"note": "16 threads; one free site beside every cell", "config": {"VERILOG_DEFINES": [], "GPL_CELL_PADDING": 2, "DPL_CELL_PADDING": 2, "PL_TARGET_DENSITY_PCT": 66}},
+  "t16hold": {"note": "16 threads; hold margin 0.05 ns instead of 0.1 (far fewer hold buffers, half the cushion)", "config": {"VERILOG_DEFINES": [], "PL_RESIZER_HOLD_SLACK_MARGIN": 0.05}},
+  "t16lean": {"note": "16 threads; both of the above buffer savings", "config": {"VERILOG_DEFINES": [], "MAX_FANOUT_CONSTRAINT": 20, "PL_RESIZER_HOLD_SLACK_MARGIN": 0.05}},
+  "t16m3":   {"note": "16 threads; offer the planner only 70 % of Metal3 as well, to push the placer harder", "config": {"VERILOG_DEFINES": [], "GRT_LAYER_ADJUSTMENTS": [0, 0.45, 0.3, 0, 0]}},
+  "flat":    {"note": "control: 12 threads with the same 10 % reserve on every layer", "config": {"GRT_LAYER_ADJUSTMENTS": [0, 0, 0, 0, 0]}},
+  "m2open":  {"note": "control: 12 threads, Metal2 allowed over the memories again", "config": {"ROUTING_OBSTRUCTIONS": null}},
+  "halo":    {"note": "12 threads; cells kept 30 um from the memories' pin faces", "config": {"FP_MACRO_VERTICAL_HALO": 30}},
+  "td":      {"note": "12 threads; timing-driven placement", "config": {"PL_TIMING_DRIVEN": true}},
+  "fifo8":   {"note": "12 threads and 8-byte host FIFOs (Ethernet transmit would have to move to data memory)", "defines": ["MOIRAI_FIFO_AW=3"]}
 }

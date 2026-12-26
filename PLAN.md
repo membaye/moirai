@@ -12,6 +12,8 @@
 | 14-16 Jan | Write-up, waveforms, short video | Someone else can follow it cold |
 | 17 Jan | Submit, a day early | |
 
+Done on 25 December, fifth round: the third layout run came back with its report artifact, which shows where routing fails: 86 % of 7,850 violations are in the thread family matrix and the thread timers. With the same settings the second run had got to 9, so 16 threads is on the edge here. The layout is now the 12-thread build with the planner steered off Metal2; a watchdog stops hopeless runs early; the sweep starts on every push and tries 16 and 14 threads in seven ways (docs/LAYOUT.md).
+
 Done on 25 December, fourth round: two results came back. The layout routed down to 9 violations, all on Metal2, and sat there until the six-hour limit; the cause is probably wires crossing the memories on Metal2, which is now blocked (docs/LAYOUT.md). And CI's lockstep found a real kernel bug: an instruction that forks and ends at once woke a joining parent too early. Fixing it showed that most random programs had been compared for only a few instructions, so the generator was rebuilt and a set of aimed, planted bugs added (docs/VERIFICATION.md).
 
 Done on 23 December, third round: read the first full layout log (docs/LAYOUT.md). The run was cancelled in detailed routing, not failed, but it carried 4,582 avoidable hold buffers and 13,690 global-routing overflows. Flow settings changed, reset synchronised, thread count and FIFO depth made build options, and a `sweep` workflow added that lays the chip out twelve ways in parallel and reports on each.
@@ -20,7 +22,7 @@ Done on 22 December, second round: trace and data memory, replay, wide I/O, full
 
 ## Risks
 
-1. **Routing.** No longer a question of room: the 25 December run got from 57,711 violations to 9 in three hours. What is left is local. If blocking Metal2 over the memories does not clear it, the next run's summary lists each remaining violation with coordinates and nets, and the fix is aimed at those (a halo at the pin faces, or a keep-out). 12 threads remain the fallback if something structural turns up.
+1. **Routing.** The 16-thread layout is on the edge: one run reached 9 violations and the next, with the same settings, 7,850. The failures are in two crossbar blocks that scale with the thread count. Plan: get the 12-thread build through the whole pipeline first, then take the largest thread count the sweep shows to route (16, else 14, else stay at 12). If 12 does not route either, the next step is restructuring those two blocks in RTL, not more flow settings.
 2. **SRAM power.** The settings are adapted from Tiny Tapeout's 256x16 example, and the placement of two 512x32 macros from the PRISM entry, which uses the same pair. The flow has not confirmed either here.
 3. **Timing after layout.** The flow repairs at all three corners. After the clock tree its own estimate had the slow corner at +0.12 ns at 60 MHz, and after global routing the typical corner had 5.4 ns in hand. That is too thin at the slow corner to know the answer before a routed run, and this flow version fails a build for any miss, so for now setup is enforced at the typical corner only and hold at all three. If the routed slow corner meets, enforce all three again. Report the measured slack per corner in the write-up.
 4. **The compiler slips.** The assembler already covers every program, so the entry stands without it.

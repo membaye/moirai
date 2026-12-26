@@ -4,7 +4,70 @@ Nothing here is a result on silicon, and no run has produced a GDS yet. This
 page records what each layout run measured, what was changed because of it, and
 how to run the next experiment. The newest run is first.
 
-## The run of 25 December (out of time, 9 violations from done)
+## Run 3, 25 December 10:40 UTC: stuck in two blocks
+
+Settings as after run 2, with Metal2 kept off the memories. It was stopped by
+the six-hour limit after eleven router passes, each 20 to 42 minutes long,
+with 7,850 violations left:
+
+    68,761  52,335  48,960  18,840  14,269  12,548  11,707  11,190  9,973  9,440  7,850
+
+Run 2, on almost the same netlist and settings, had 4,872 after the fourth
+pass and 621 after the sixth.
+
+This time the `flow-report` artifact came back, so the violations have places
+and names (`flow/report.py` on the artifact reproduces all of this):
+
+| where | violations | signals named most often |
+|---|---|---|
+| x 650 to 920, y 30 to 200 um | 3,093 | `sys.core.anc[][]`, the ancestor matrix |
+| x 750 to 980, y 300 to 500 um | 3,675 | `sys.core.tm[][]`, the per-thread timers |
+| elsewhere in the logic | 1,082 | both of the above |
+| at or between the memories, under the pins | 0 (over 1,200 in the early passes, 23 after the fifth, none after that) | |
+
+69 % are on Metal2. Half of all the nets involved are ones the flow made
+itself: outputs of fanout and hold buffers.
+
+What this says:
+
+1. **The trouble is two blocks.** The ancestor matrix records, for every pair
+   of threads, whether one descends from the other: 16 x 16 flops read by row,
+   by column and all at once. The timers are 16 x 16 flops, each compared with
+   the clock every cycle and written from three buses. Both are crossbars:
+   every row has to meet every column, so they need far more wire per cell than
+   the rest of the design, and the tools place them as densely as everything
+   else.
+2. **Run 2 was luck.** With the same settings the placer spread its congested
+   cells by 5.7 % of their area in run 2 and by 2.5 % in run 3. At 16 threads
+   the design sits on the edge of what routes here, and a small difference in
+   placement decides it.
+3. **The planner fills the wrong layer.** Metal2 is where every cell pin is
+   reached. The global router filled it to 58 % and left Metal4, the other
+   vertical layer, at 14 %.
+4. **The memories are no longer a problem area.** With Metal2 kept off them,
+   every violation near a memory was gone after six passes. That is
+   consistent with the guess made after run 2 and still not proof of it.
+
+What changed because of it:
+
+| change | where | why |
+|---|---|---|
+| the layout is of the **12-thread build**, for now | `VERILOG_DEFINES` in `src/config.json` | points 1 and 2. At 12 the matrix is 44 % smaller, the timers 25 %, the whole design 10 %. The RTL default and every simulation stay at 16 |
+| Metal2 offered at 55 %, Metal3 at 80 % | `GRT_LAYER_ADJUSTMENTS` | point 3: moves through-traffic to Metal4. The placer judges congestion with the same numbers, so it also spreads the dense blocks more |
+| a net is buffered above 16 loads, not 10 | `MAX_FANOUT_CONSTRAINT` | half of the nets in the violations were buffer outputs; at 10, every signal that goes to all 12 threads is split in two |
+| timing is repaired again after global routing | `RUN_POST_GRT_RESIZER_TIMING` | hold is enforced at all corners and had 0.075 ns left at the typical corner at that point |
+| a watchdog stops a layout that is not converging | `flow/watchdog.sh`, both workflows | run 3 was recognisably lost after its fourth pass, three hours before the limit |
+| the sweep starts by itself on a push | `.github/workflows/sweep.yaml` | three single attempts took three days. It now tries, in parallel, 16 and 14 threads with these settings and four ways of thinning the two blocks |
+| CI lockstep runs at 16 and at 12 threads | `.github/workflows/lockstep.yaml` | check what is laid out |
+
+Twelve threads is a retreat to get one build through the whole pipeline
+(routing, DRC, LVS, precheck, gate-level tests), where there may be more to
+find. If a 16- or 14-thread variant routes in the sweep, removing one line of
+`src/config.json` brings it back.
+
+None of these changes has been through a layout run.
+
+## Run 2, 25 December 01:40 UTC: out of time, 9 violations from done
 
 With the settings chosen after the first run (below), the gds job routed the
 chip down to nine violations and then repeated that number for thirty passes,
@@ -45,7 +108,8 @@ Three things were learned.
    to leave through the macro's own pin row: 188 pins 0.26 um square, some
    0.51 um apart on a 0.48 um track grid, with their stubs running 8.7 um into
    the macro. Nine stubborn Metal2 violations is what that would look like.
-   This is the most likely place, not a confirmed one.
+   This is the most likely place, not a confirmed one. (Run 3 kept Metal2 off
+   the memories and ended with no violation near them.)
 3. **The flow repairs timing at all three corners, and fails a build for a
    setup miss at any of them.** Both are settings of LibreLane 3.1 for this
    PDK; the previous version checked the typical corner only. The first matters
@@ -79,7 +143,7 @@ The report also had a blind spot, now fixed: OpenROAD's own log for the routing
 step stays empty while it runs, so the summary of this run had no routing
 section. It now reads the flow's console log and the router's report files.
 
-## The run of 23 December (cancelled)
+## Run 1, 23 December: cancelled
 
 The gds job passed lint, synthesis, floorplan, placement, clock tree, timing
 repair and global routing, then entered detailed routing and was cancelled 50
@@ -181,55 +245,55 @@ of the pick tree and a row and column of the family matrix.
 
 ## The sweep
 
-`Actions -> sweep -> Run workflow` lays the chip out once per entry of
+`.github/workflows/sweep.yaml` lays the chip out once per entry of
 `flow/variants.json`, in parallel, with the same commands the gds action runs.
-Every job writes a summary (the tables above, the router's violation count pass
-by pass, a map of where the violations are, timing) whether it finishes, fails
-or runs out of time, and keeps the run's logs as an artifact named
+It starts on every push that touches `src/` or `flow/`, with the default set
+below, and by hand from Actions -> sweep -> Run workflow (names, `default` or
+`all`). Every job writes a summary whether it finishes, fails, is stopped by
+the watchdog or runs out of time, and keeps the run's logs as an artifact named
 `sweep-<variant>`.
 
-| variant | question it answers |
+The default set is the ways back up from the 12-thread layout:
+
+| variant | what it tries |
 |---|---|
-| `base` | does the checked-in configuration route? |
-| `m2open` | control: was it the Metal2 over the memories? |
-| `halo` | do the memories' pin faces need more room? |
-| `adj0` | should the global router plan with every track? |
-| `d52`, `d60` | spread the cells or pack them? |
-| `td` | does timing-driven placement buy setup margin, and what does it cost in wire? |
-| `grtfix` | does a second repair after global routing help? |
-| `hold05` | what a 0.05 ns hold margin saves in buffers (at the fast corner most paths sit between 0.15 and 0.2 ns) |
-| `nt12` | what 12 threads buy |
-| `fifo8`, `lean` | what 8-byte FIFOs buy, alone and with 12 threads |
+| `t16` | 16 threads with the settings as checked in |
+| `t14` | 14 threads |
+| `t16fan` | 16 threads; a net is buffered above 20 loads instead of 16, so that signals going to all 16 threads are not split |
+| `t16pad` | 16 threads; one free site beside every cell |
+| `t16hold` | 16 threads; hold margin 0.05 ns instead of 0.1, which removes most hold buffers and halves the cushion |
+| `t16lean` | 16 threads; `t16fan` and `t16hold` together |
+| `t16m3` | 16 threads; the planner is offered 70 % of Metal3 |
 
-`fifo8` and `lean` are layout questions only for now: at 8 bytes the Ethernet
-transmit test underruns, because a host on SPI cannot refill faster than
-10 Mbit/s drains. Taking either would mean sending frames from data memory
-instead, which is the better design for a slow host anyway.
+By hand only: `base` (the checked-in layout), `flat` and `m2open` (controls:
+without the per-layer reserves, without the Metal2 keep-out), `halo`, `td`,
+`fifo8`.
 
-To read a result: zero overflow in global routing, then a violation count that
-falls by a large factor in the first three or four passes, is a run that will
-finish. A count that stalls in the thousands will not.
+To read a result: a violation count that falls by a large factor in the first
+four passes is a run that will finish. `flow/report.py --hopeless` holds the
+thresholds the watchdog uses: more than 12,000 after pass 3, 5,000 after pass
+5 or 1,000 after pass 10 stops the run. The one run that converged had 4,872,
+621 and 90 at those points.
 
-The same report runs at the end of the gds job (`flow-report` artifact and the
-job summary), including when the job is cancelled.
-
-By hand, on any LibreLane run directory:
+By hand, on any LibreLane run directory or on an unpacked `flow-report`
+artifact:
 
     python3 flow/report.py runs/wokwi
 
-## Checks after the changes of 25 December
+## Checks after the changes of 25 December (evening)
 
-Run here, on RTL and on a locally synthesised netlist, not on a layout:
+Run here, on RTL and on locally synthesised netlists, not on a layout:
 
-- Lockstep against the model: 150,000 random programs at 16 threads and 25,000
-  at 12, all equal, with the rebuilt generator (docs/VERIFICATION.md).
-- Aimed planted bugs in the family logic: 17 of 17 caught.
-- Protocol suite on RTL: 17 of 17. On gates (netlist from `syn/synth.sh`, zero
-  delay): 17 of 17.
-- Lint clean (Verilator `-Wall`, Yosys `check`) at 16 threads and at 12 with
-  8-byte FIFOs.
-- `flow/report.py` on the log of the 25 December run, rebuilt into a run
-  directory with an empty routing log as on the runner. The violation list and
-  map were tested on made-up report files, because the real ones are in the
-  artifact and not in the log; their exact format is an assumption until a run
-  confirms it.
+- No RTL changed in this round, so the checks of the morning stand: lockstep on
+  150,000 random programs at 16 threads and 25,000 at 12, 17 of 17 planted
+  family bugs caught, the protocol suite 17 of 17 on RTL and on gates at 16
+  threads.
+- New, for the build now being laid out: the protocol suite at 12 threads, 17
+  of 17 on RTL and 17 of 17 on a netlist synthesised here
+  (`DEFS=-DMOIRAI_NT=12 sh syn/synth.sh`); 3,913 flops, 447,755 um2 mapped for
+  speed, +6.2 ns at the slow corner before layout.
+- Lockstep at 14 threads: 10,000 programs, all equal.
+- `flow/report.py` on the real artifact of run 3: the router's report files are
+  read as assumed, and every number in the run 3 section above comes from it.
+- `flow/watchdog.sh` with a stand-in for the flow: it stops a copy of run 3
+  and leaves a copy of run 2 alone. It has not run on GitHub.

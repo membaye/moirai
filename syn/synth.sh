@@ -1,4 +1,5 @@
 #!/bin/sh
+# Another build size: DEFS=-DMOIRAI_NT=12 sh syn/synth.sh
 # Mapped area and pre-layout timing at the slow corner. Needs yosys, OpenSTA (STA=path) and the IHP PDK (PDK=path).
 # Pre-layout means no wires: treat the slack as an upper bound.
 cd "$(dirname "$0")/.." || exit 1
@@ -7,7 +8,7 @@ L=$PDK/ihp-sg13cmos5l/libs.ref/sg13cmos5l_stdcell/lib/sg13cmos5l_stdcell_slow_1p
 S=$PDK/ihp-sg13g2/libs.ref/sg13g2_sram/lib/RM_IHPSG13_1P_512x32_c2_bm_bist_slow_1p08V_125C.lib
 printf 'set_driving_cell sg13cmos5l_buf_2\nset_load 20.0 [all_outputs]\n' > /tmp/abc.constr
 cat > /tmp/syn.ys <<Y
-read_verilog src/project.v src/moirai_sys.v src/moirai_core.v src/moirai_tape.v src/moirai_ram.v src/moirai_host.v src/moirai_fifo.v src/sram_bb.v
+read_verilog $DEFS src/project.v src/moirai_sys.v src/moirai_core.v src/moirai_tape.v src/moirai_ram.v src/moirai_host.v src/moirai_fifo.v src/sram_bb.v
 synth -top tt_um_moirai -flatten
 dfflibmap -liberty $L
 abc -D $(python3 -c "print(int($NS*1000*0.55))") -constr /tmp/abc.constr -liberty $L

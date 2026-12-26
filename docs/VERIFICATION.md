@@ -22,7 +22,7 @@ Cases start from random register, CRC and polynomial contents, and with the cloc
 
 A failure prints the case's name, such as `51702992285/10060`; `python3 tools/lockstep.py one 51702992285/10060` reruns that case and lists its program. (A name gives the same case only with the generator of the same commit.)
 
-The thread count is a build option (it may have to come down for the layout to route), and the model takes the same number: `MOIRAI_NT=12 sh sim/build.sh`, then `MOIRAI_NT=12 python3 tools/lockstep.py 20000`. With fewer than 16 threads the tree that picks the next thread is no longer balanced, and a tree that simply numbers its leaves left to right breaks the order rule: such a build fails within the first dozen random programs, with thread 4 run ahead of thread 0 at the same instant. The leaves are dealt so that the rule holds for any count, and both 16 and 12 pass 20,000 programs.
+The thread count is a build option (it may have to come down for the layout to route), and the model takes the same number: `MOIRAI_NT=12 sh sim/build.sh`, then `MOIRAI_NT=12 python3 tools/lockstep.py 20000`. With fewer than 16 threads the tree that picks the next thread is no longer balanced, and a tree that simply numbers its leaves left to right breaks the order rule: such a build fails within the first dozen random programs, with thread 4 run ahead of thread 0 at the same instant. The leaves are dealt so that the rule holds for any count. CI runs the lockstep at 16 threads (the RTL's default) and at 12 (what the layout currently uses) on every push; 14 passed 10,000 programs here.
 
 This found real bugs in this round of work, each of which no directed test would have looked for:
 

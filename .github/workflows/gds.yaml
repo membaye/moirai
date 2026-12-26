@@ -13,6 +13,12 @@ jobs:
         with:
           submodules: recursive
 
+      # Stops the layout hours early when the detailed router is plainly not converging
+      # (flow/watchdog.sh; the thresholds are in flow/report.py). It cannot fail the job by itself.
+      - name: Watchdog
+        continue-on-error: true
+        run: nohup sh flow/watchdog.sh > watchdog.log 2>&1 &
+
       - name: Build GDS
         uses: TinyTapeout/tt-gds-action@ttihp27a
         with:
@@ -23,7 +29,9 @@ jobs:
       - name: Layout report
         if: always()
         continue-on-error: true
-        run: python3 flow/report.py runs/wokwi --label gds --out flow_report | tee -a "$GITHUB_STEP_SUMMARY" || true
+        run: |
+          if [ -f watchdog.txt ]; then (echo "> $(cat watchdog.txt)"; echo) | tee -a "$GITHUB_STEP_SUMMARY"; fi
+          python3 flow/report.py runs/wokwi --label gds --out flow_report | tee -a "$GITHUB_STEP_SUMMARY" || true
 
       - name: Keep the layout reports
         if: always()
